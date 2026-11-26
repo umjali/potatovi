@@ -79,6 +79,19 @@ $env:VICTORY_TEXTURE_BACK = "1"
 $env:VICTORY_RELAY = "0"
 $env:VICTORY_LATE_WAIT = "2"
 
+# 4. Proven CPU/GPU throughput optimizations (zero extra RAM, keeps LOW_MEM stability)
+$env:VICTORY_CARD_REHASH_RUNS = "1"
+$env:VICTORY_JOIN_COPIES = "1"
+$env:VICTORY_ASYNC_SUBMIT = "1"
+$env:VICTORY_FAST_CORES = "1"
+$env:VICTORY_INDIRECT_WINDOW = "1"
+$env:VICTORY_INDIRECT_GATHER = "1"
+$env:VICTORY_JOIN_PARTS = "1"
+$env:VICTORY_BACK_OWN_VIEW = "1"
+$env:VICTORY_MERGE_GAP = "64"
+$env:VICTORY_MERGE_RUNS = "4096"
+$env:VICTORY_COPY_PLAIN = "1"
+
 if ($RayTracing) {
     $env:VICTORY_BVH_BUILDER = "1"
 }

@@ -24,7 +24,7 @@ Fork focado em **hardware low-end (GPUs de 6 GB VRAM e 16 GB RAM, incluindo lapt
 | **2. Cutscene Inicial (Vice City / Carro / Prisão)** | Geometria 3D, iluminação direta, pele/olhos/cabelo e reflexos da cidade renderizando normalmente em **480p / 720p** | Migração para base `fxceless/victory-fork` corrigiu pele/cabelo sem cor (*character bake*) e baixou o tempo de frame de ~4.300 ms para ~560–920 ms na cutscene. |
 | **3. Estabilidade de GPU (TDR `0x887A0007`)** | **Resolvido** (0 crashes de GPU na última rodada longa de 6m 23s) | O limite padrão de 2s do Windows TDR matava o driver em picos de transição de cena. `TdrDelay = 10s` + `VICTORY_LOW_MEM=1` eliminaram o `0x887A0007`. |
 | **4. Estouro de VRAM/RAM (`nvwgf2umx.dll`)** | **Mitigado** — VRAM mantida sob controle e **6m 23s** rodando direto até a cena do barco | O `resource.rs` original tinha `FLOOR = 2 GiB` incondicional (feito para 12 GB VRAM) e não checava RAM física livre. Com `VICTORY_LOW_MEM=1` + `VICTORY_MAX_TEX_DIM=256` + `480p`, parou o crash no driver NVIDIA. |
-| **5. Cena do Barco (`fbk_stry000`)** | Chegamos à cena do barco (`Frame 1837`, player carregado); fix aplicado (`VICTORY_TEXTURE_BACK=1`) | Sem `VICTORY_TEXTURE_BACK=1`, o barco afundava (`Z = -13.08`) e travava o streaming até lotar `INSTANCE_LIST (45000/45000)`. Flag ativada por padrão no `potatovi_run.ps1` para validação. |
+| **5. Cena do Barco → Gameplay** | **Gameplay alcançada e estável (0 crashes, RAM estável em ~1.900 MB, 0,8–1,9 fps com 4.555–7.280 draws/frame)** | `VICTORY_TEXTURE_BACK=1` resolveu o barco afundando (`INSTANCE_LIST`), e `VICTORY_RELAY=0` + `VICTORY_LATE_WAIT=2` eliminaram o `0x887A0007` na entrada da gameplay. Texturas consomem apenas `2,4 ms/frame` e `13 MB` VRAM com `MAX_TEX_DIM=256`. |
 
 ---
 
