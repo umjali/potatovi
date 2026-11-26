@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v3.2 — Commit-Safe Shaders + Full VRAM Tile Mips + Async CPU
+# PotatoVI Launcher v3.3 — Copy-Engine Queue2 + In-Flight Fetch + 64-Thread Hash + Fast Heap Pass
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -64,7 +64,15 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_BAKE_SOURCES             = "full"
     $env:VICTORY_BAKE_TEXTURES_MS         = "4000"
     $env:VICTORY_EARLY_TEXTURES_MS        = "30"
-    $env:VICTORY_CARD_BUFFERS_MB          = "512"
+    $env:VICTORY_CARD_BUFFERS_MB          = "640"
+    $env:VICTORY_CARD_BUFFERS_MIN_MB      = "1"
+    $env:VICTORY_CARD_FETCH_INFLIGHT      = "1"
+    $env:VICTORY_QUEUE2                   = "3"
+    $env:VICTORY_WIDE_BACK                = "1"
+    $env:VICTORY_WIDE_MERGE               = "1"
+    $env:VICTORY_BACK_OWN_VIEW            = "1"
+    $env:VICTORY_DIRTY_4K                 = "1"
+    $env:VICTORY_GATHER_SEGMENTS          = "1"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1800"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "90"
@@ -76,6 +84,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_TEXTURE_CATCHUP          = "1"
     $env:VICTORY_REUPLOAD_WHEN_FULL       = "1"
     $env:VICTORY_HEAP_RECHECK             = "1"
+    $env:VICTORY_HEAP_RECHECK_EVERY       = "60"
     $env:VICTORY_HEAP_WORKER              = "1"
     $env:VICTORY_REAPER                   = "1"
     $env:VICTORY_RETIRE_LEAN              = "1"
@@ -83,6 +92,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_TABLE_STAGES             = "1"
     $env:VICTORY_PARALLEL_REFRESH         = "1"
     $env:VICTORY_WIDE_REFRESH             = "1"
+    $env:VICTORY_LIGHT_REFRESH            = "1"
     $env:VICTORY_SETTLE_ROOM              = "1"
     $env:VICTORY_RELAY                    = "2"
     $env:VICTORY_LATE_WAIT                = "2"
@@ -113,7 +123,15 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LEVELS_MIN_KB            = "64"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_LOW_MEM                  = "1"
-    $env:VICTORY_CARD_BUFFERS_MB          = "512"
+    $env:VICTORY_CARD_BUFFERS_MB          = "640"
+    $env:VICTORY_CARD_BUFFERS_MIN_MB      = "1"
+    $env:VICTORY_CARD_FETCH_INFLIGHT      = "1"
+    $env:VICTORY_QUEUE2                   = "3"
+    $env:VICTORY_WIDE_BACK                = "1"
+    $env:VICTORY_WIDE_MERGE               = "1"
+    $env:VICTORY_BACK_OWN_VIEW            = "1"
+    $env:VICTORY_DIRTY_4K                 = "1"
+    $env:VICTORY_GATHER_SEGMENTS          = "1"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "768"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "768"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
@@ -125,6 +143,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_TEXTURE_CATCHUP          = "1"
     $env:VICTORY_REUPLOAD_WHEN_FULL       = "1"
     $env:VICTORY_HEAP_RECHECK             = "1"
+    $env:VICTORY_HEAP_RECHECK_EVERY       = "60"
     $env:VICTORY_HEAP_WORKER              = "1"
     $env:VICTORY_REAPER                   = "1"
     $env:VICTORY_RETIRE_LEAN              = "1"
@@ -169,7 +188,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v3.2 (ASYNC CPU + FULL TILES + COMMIT SAFE) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v3.3 (QUEUE2 + INFLIGHT + 64T HASH + FAST HEAP) - Start: $nowStr")
 $banner.Add(" Profile: $($Profile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

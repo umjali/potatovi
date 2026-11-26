@@ -190,16 +190,23 @@ impl<C: Clone> Picked<C> {
             return all();
         }
         let mut due = changed;
+        let mut forgotten_slots = Vec::new();
         for e in forgotten {
             if let Some(slots) = self.by_entry.remove(&e) {
                 // Only those whose record still names the entry.
-                due.extend(
-                    slots
-                        .into_iter()
-                        .filter(|s| self.record_of(*s).is_some_and(|r| entry(r) == Some(e))),
-                );
+                for s in slots {
+                    if self.record_of(s).is_some_and(|r| entry(r) == Some(e)) {
+                        forgotten_slots.push(s);
+                    }
+                }
             }
         }
+        // Immediately forget invalidated entries so `is_kept_with_record` is
+        // guaranteed false for any slot whose underlying view entry was freed.
+        for &s in &forgotten_slots {
+            self.forget(s);
+        }
+        due.extend(forgotten_slots);
         due.extend(self.slots.iter().filter(|&(&slot, kept)| record(slot) != Some(kept.record)).map(|(&slot, _)| slot));
         let orphans_too = pass.is_multiple_of(ORPHANS_EVERY);
         due.extend(
@@ -216,6 +223,12 @@ impl<C: Clone> Picked<C> {
             .get(&slot)
             .map(|s| s.record)
             .or_else(|| self.orphans.get(&slot).copied())
+    }
+
+    /// True if `slot` is already kept (not an orphan, and not invalidated by
+    /// `forgotten` in [`Picked::plan`]) with the exact descriptor `record`.
+    pub(crate) fn is_kept_with_record(&self, slot: u32, record: Record) -> bool {
+        self.slots.get(&slot).is_some_and(|s| s.record == record)
     }
 
     fn clear(&mut self) {
