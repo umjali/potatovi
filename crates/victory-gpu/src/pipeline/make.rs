@@ -16,7 +16,7 @@
 //! runs only once and whose pipeline takes longer is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -359,19 +359,113 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
-            // An early entry can have been promoted and claimed already.
-            std::iter::from_fn(|| self.early.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        })?;
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        if let Some(p) = self.requested.pop_front() {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
+        // An early entry can have been promoted and claimed already.
+        let p = std::iter::from_fn(|| self.early.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, false))
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Workers currently inside `Pending::make()` (DXIL translation + driver PSO compile).
+static ACTIVE_COMPILES: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveCompileGuard;
+impl ActiveCompileGuard {
+    fn enter() -> Self {
+        ACTIVE_COMPILES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveCompileGuard {
+    fn drop(&mut self) {
+        ACTIVE_COMPILES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Prevents multiple concurrent shader/driver compiles from exhausting the
+/// Windows commit charge (`0x887A0007`) on 16 GB RAM machines.
+/// - When commit headroom < 3.5 GiB or free physical RAM < 384 MiB:
+///   - Speculative `EARLY` prewarm pipelines pause until headroom returns.
+///   - `REQUESTED` pipelines serialize down to 1 active compiler at a time.
+/// - When commit headroom < 1.5 GiB (imminent WDDM crash): even the single
+///   active compiler backs off briefly so sweeps/frames can release memory.
+#[cfg(windows)]
+fn wait_for_compile_headroom(is_requested: bool) {
+    const MIB: u64 = 1024 * 1024;
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let mut waited_ms: u64 = 0;
+    loop {
+        let Some((phys, commit)) = crate::host::available_memory() else {
+            return;
+        };
+        let critical = commit < 1536 * MIB || phys < 256 * MIB;
+        let tight = commit < 3584 * MIB || phys < 384 * MIB;
+        if !tight {
+            return;
+        }
+        let active = ACTIVE_COMPILES.load(Ordering::Acquire);
+        if !is_requested {
+            // Speculative background prewarm: never race against tight commit.
+            if waited_ms == 0 {
+                let now = crate::host::now_ms();
+                let prev = LAST_LOG.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 5_000
+                    && LAST_LOG.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    tracing::info!(
+                        avail_phys_mb = phys / MIB,
+                        avail_commit_mb = commit / MIB,
+                        active_compiles = active,
+                        "throttling background pipeline prewarm under memory pressure"
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            waited_ms += 350;
+            // Re-check indefinitely until memory pressure eases; if a requested
+            // pipeline arrives, other workers (or this one after waking) handle it.
+            if waited_ms >= 3_500 && !critical && active == 0 {
+                return;
+            }
+            continue;
+        }
+        // REQUESTED by a live draw/dispatch:
+        // Allow 1 compile at a time unless commit is critically low (< 1.5 GiB).
+        if !critical && active == 0 {
+            return;
+        }
+        if waited_ms >= 3_000 && active == 0 {
+            return;
+        }
+        if waited_ms == 0 {
+            let now = crate::host::now_ms();
+            let prev = LAST_LOG.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 5_000
+                && LAST_LOG.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                tracing::warn!(
+                    avail_phys_mb = phys / MIB,
+                    avail_commit_mb = commit / MIB,
+                    active_compiles = active,
+                    "serializing pipeline compilation to protect Windows commit limit"
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        waited_ms += 150;
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_compile_headroom(_is_requested: bool) {}
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -394,11 +488,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some(item) = queue.pop() {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -430,7 +524,12 @@ fn workers() -> bool {
                         }
                     }
                     loop {
-                        next().make();
+                        let (p, is_requested) = next();
+                        wait_for_compile_headroom(is_requested);
+                        {
+                            let _guard = ActiveCompileGuard::enter();
+                            p.make();
+                        }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -535,10 +634,13 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        let (p1, r1) = queue.pop().unwrap();
+        assert!(Arc::ptr_eq(&p1, &requested) && r1);
+        let (p2, r2) = queue.pop().unwrap();
+        assert!(Arc::ptr_eq(&p2, &promoted) && r2);
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
+        let (p3, r3) = queue.pop().unwrap();
+        assert!(Arc::ptr_eq(&p3, &earlier) && !r3);
         assert!(queue.pop().is_none());
     }
 }

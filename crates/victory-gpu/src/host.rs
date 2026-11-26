@@ -146,18 +146,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     available_memory().map(|(phys, _)| phys)
 }
 
-/// True when GPU VRAM (>= 82% of budget), physical RAM (< 2.5 GiB), or
-/// remaining Windows commit limit (< 5 GiB) is under pressure.
+/// True when GPU VRAM (>= 85% of budget), physical RAM (< 512 MiB), or
+/// remaining Windows commit limit (< 3.5 GiB) is under pressure.
 pub(crate) fn memory_tight() -> bool {
     const MIB: u64 = 1024 * 1024;
     if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
         && budget > 0
-        && u128::from(used) * 100 >= u128::from(budget) * 82
+        && u128::from(used) * 100 >= u128::from(budget) * 85
     {
         return true;
     }
     if let Some((phys, commit)) = available_memory()
-        && (phys < 2560 * MIB || commit < 5120 * MIB)
+        && (phys < 512 * MIB || commit < 3584 * MIB)
     {
         return true;
     }
@@ -246,7 +246,7 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
     let low = low_mem();
     let normal_ms: u64 = if low { 4_000 } else { 10_000 };
     let moderate_ms: u64 = if low { 2_500 } else { 5_000 };
@@ -254,10 +254,10 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     let Some(avail) = avail_phys else {
         return normal_ms;
     };
-    let (hi_gib, mod_gib) = if low { (3, 5) } else { (2, 4) };
-    if avail < hi_gib * GIB {
+    let (hi_mib, mod_mib) = if low { (768, 1536) } else { (512, 1280) };
+    if avail < hi_mib * MIB {
         HIGH_MS
-    } else if avail < mod_gib * GIB {
+    } else if avail < mod_mib * MIB {
         moderate_ms
     } else {
         normal_ms
@@ -273,9 +273,9 @@ pub(crate) fn ram_sweep_idle_ms() -> u64 {
         return ram_idle_ms(None);
     };
     let by_phys = ram_idle_ms(Some(phys));
-    let by_commit = if commit < 8 * GIB {
+    let by_commit = if commit < 5 * GIB {
         2_000
-    } else if commit < 12 * GIB {
+    } else if commit < 8 * GIB {
         4_000
     } else {
         by_phys

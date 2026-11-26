@@ -1470,10 +1470,13 @@ pub(crate) fn room() -> bool {
     let mem = crate::host::available_memory();
     if BAKE_PRIORITY.load(Relaxed) > 0 {
         // Guarantee character skin/decoration bake unless Windows itself is at hard OOM.
-        return mem.is_none_or(|(phys, commit)| phys >= 1024 * MIB && commit >= 2048 * MIB);
+        return mem.is_none_or(|(phys, commit)| phys >= 256 * MIB && commit >= 1536 * MIB);
     }
-    // Always protect Windows physical RAM & commit charge so WDDM never collapses with 0x887A0007.
-    if mem.is_some_and(|(phys, commit)| phys < 2048 * MIB || commit < 5120 * MIB) {
+    // Protect Windows commit limit (and extreme physical RAM exhaustion) so WDDM never
+    // collapses with 0x887A0007. Note: on 16 GB RAM PCs, Windows naturally keeps free
+    // physical RAM around 500-1500 MB via Standby/Pagefile, so gating on commit charge
+    // avoids falsely starving texture uploads while gigabytes of commit & VRAM are free.
+    if mem.is_some_and(|(phys, commit)| phys < 384 * MIB || commit < 2560 * MIB) {
         evict_lru_placed(256 << 20);
         return false;
     }
@@ -1514,7 +1517,7 @@ pub(crate) fn room() -> bool {
     let low = crate::host::low_mem();
     let floor: u64 = if low { 512 << 20 } else { FLOOR };
     if low
-        && mem.is_some_and(|(phys, _)| phys < (2u64 << 30))
+        && mem.is_some_and(|(phys, commit)| phys < 512 * MIB || commit < 3072 * MIB)
     {
         return false;
     }
@@ -1532,6 +1535,53 @@ pub(crate) fn room() -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Dedicated VRAM-focused headroom check for on-demand mip tile mappings
+/// (`crate::tiles::Tiled::uploaded`). Mapping mip tiles into already-resident
+/// 64 MiB GPU DEFAULT heaps consumes GPU VRAM rather than persistent system RAM,
+/// so gating on DXGI VRAM headroom (plus an emergency commit floor) keeps full
+/// LOD mip levels populating instead of leaving textures black on 16 GB RAM PCs.
+#[cfg(windows)]
+pub(crate) fn vram_room() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MIB: u64 = 1024 * 1024;
+    let mem = crate::host::available_memory();
+    if BAKE_PRIORITY.load(Relaxed) > 0 {
+        return mem.is_none_or(|(_, commit)| commit >= 1024 * MIB);
+    }
+    if mem.is_some_and(|(_, commit)| commit < 1536 * MIB) {
+        return false;
+    }
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    if let Some([budget, used, ..]) = video
+        && budget > 0
+    {
+        let ceiling = budget / 100 * room_percent();
+        if used >= ceiling {
+            evict_lru_placed(256 << 20);
+            let still_full = crate::host::host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|[b, u, ..]| b > 0 && u >= b / 100 * room_percent());
+            if still_full {
+                return false;
+            }
+        }
+    }
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    });
+    if let Some(limit) = limit {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        if filled >= limit {
+            evict_lru_placed(256 << 20);
+            let now_filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            return now_filled < limit;
+        }
+    }
+    true
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2421,14 +2471,14 @@ impl OnDemand {
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).
-    /// Held levels get tiles only while the card has room ([`room`]).
+    /// Held levels get tiles while the card has VRAM room ([`vram_room`]).
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
     pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room());
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, vram_room());
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

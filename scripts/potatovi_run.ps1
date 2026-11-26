@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v3.1 — Async CPU Pipeline + Bounded RAM/VRAM + Full Visuals
+# PotatoVI Launcher v3.2 — Commit-Safe Shaders + Full VRAM Tile Mips + Async CPU
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -66,7 +66,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_EARLY_TEXTURES_MS        = "30"
     $env:VICTORY_CARD_BUFFERS_MB          = "512"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
-    $env:VICTORY_TEXTURE_BUDGET_MB        = "1600"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "1800"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "90"
     $env:VICTORY_TEXTURE_STAGE_MB         = "192"
     $env:VICTORY_TEXTURE_STAGE_MS         = "200"
@@ -87,7 +87,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_RELAY                    = "2"
     $env:VICTORY_LATE_WAIT                = "2"
     $env:VICTORY_TEXTURE_BACK             = "1"
-    $env:VICTORY_PIPELINE_WORKERS         = "4"
+    $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_HEAP_PASS_MARKED         = "1"
     $env:VICTORY_LOOKUP_CACHE             = "1"
     $env:VICTORY_LIST_REUSE               = "1"
@@ -123,7 +123,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v3.1 (ASYNC CPU + LRU) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v3.2 (ASYNC CPU + FULL TILES + COMMIT SAFE) - Start: $nowStr")
 $banner.Add(" Profile: $($Profile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
