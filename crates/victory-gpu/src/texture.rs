@@ -160,6 +160,36 @@ fn staging_pool() -> bool {
     }
 }
 
+/// Releases cached spare staging upload buffers back to the OS when host
+/// RAM, commit charge, or VRAM is under pressure.
+pub(crate) fn trim_spare() {
+    let drained: (Vec<Spare>, u64) = {
+        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if all.1 == 0 {
+            return;
+        }
+        let bytes = all.1;
+        all.1 = 0;
+        let list = std::mem::take(&mut all.0)
+            .into_values()
+            .flat_map(Vec::into_iter)
+            .collect();
+        (list, bytes)
+    };
+    let count = drained.0.len();
+    if count > 0 {
+        for Spare(buf, _) in drained.0 {
+            crate::host::retire(buf);
+        }
+        crate::host::trail(|| {
+            format!(
+                "sweep: trimmed {count} spare staging upload buffers ({} KiB) under memory pressure",
+                drained.1 >> 10
+            )
+        });
+    }
+}
+
 /// The most bytes of staging buffers kept spare (`VICTORY_STAGING_POOL_MB`).
 fn spare_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

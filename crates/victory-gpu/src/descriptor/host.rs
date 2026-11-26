@@ -1579,6 +1579,48 @@ impl HostHeap {
         remade
     }
 
+    /// Evicts any host view slots pointing at placed texture memory `start`
+    /// so the LRU VRAM evictor can reclaim the texture's memory and tiles.
+    /// Returns `None` if any slot at `start` was actively read through a draw
+    /// table recently (caller skips evicting this texture). Otherwise clears
+    /// the slots to null (safely retiring the COM references until in-flight
+    /// lists finish) and re-queues them so they reload on demand if used again.
+    pub(crate) fn evict_placed_at(&self, start: u64, frame: u64) -> Option<usize> {
+        if self.sampler {
+            return Some(0);
+        }
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_at(start)
+        };
+        if slots.is_empty() {
+            return Some(0);
+        }
+        for &slot in &slots {
+            if self.tabled_lately(slot, frame) {
+                return None;
+            }
+        }
+        let mut cleared = Vec::new();
+        {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                if made.get(slot as usize).is_some_and(|&key| key != 0) {
+                    self.unmake(&mut made, slot);
+                    cleared.push(slot);
+                }
+            }
+        }
+        if !cleared.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &cleared {
+                // Re-queue for lazy reload after a few frames if VRAM opens up.
+                textures.changed(slot, frame, frame + 8);
+            }
+        }
+        Some(cleared.len())
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot

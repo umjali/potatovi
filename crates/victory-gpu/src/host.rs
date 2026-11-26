@@ -129,15 +129,84 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available physical RAM and remaining Windows commit charge (in bytes),
+/// from `GlobalMemoryStatusEx`.
+pub(crate) fn available_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    available_memory().map(|(phys, _)| phys)
+}
+
+/// True when GPU VRAM (>= 82% of budget), physical RAM (< 2.5 GiB), or
+/// remaining Windows commit limit (< 5 GiB) is under pressure.
+pub(crate) fn memory_tight() -> bool {
+    const MIB: u64 = 1024 * 1024;
+    if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+        && u128::from(used) * 100 >= u128::from(budget) * 82
+    {
+        return true;
+    }
+    if let Some((phys, commit)) = available_memory()
+        && (phys < 2560 * MIB || commit < 5120 * MIB)
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether new D3D12 heaps/resources are created `CREATE_NOT_RESIDENT` and
+/// explicitly waited on via `MakeResident` before any live descriptor heap
+/// slot can expose them (ported from VIctory-7900XTX `0322b39`; on by
+/// default, `VICTORY_WAIT_RESIDENT=0` disables).
+fn wait_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+}
+
+/// Heap flag paired with [`resident`].
+pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
+    if wait_resident() {
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
+/// Blocks until a newly created heap/resource (created with [`not_resident`])
+/// is resident in GPU page tables so live shaders cannot page-fault on it.
+pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    if !wait_resident() {
+        return Ok(());
+    }
+    static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let started = std::time::Instant::now();
+    let pageable: ID3D12Pageable = object.cast()?;
+    // SAFETY: `pageable` is a live D3D12 resource or heap owned by `device`.
+    let res = unsafe { device.MakeResident(&[Some(pageable)]) };
+    let us = started.elapsed().as_micros() as u64;
+    let n = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    STATS[1].fetch_add(us, Ordering::Relaxed);
+    STATS[2].fetch_max(us, Ordering::Relaxed);
+    if n >= 2000 * (SAID.load(Ordering::Relaxed) + 1) {
+        SAID.store(n / 2000, Ordering::Relaxed);
+        tracing::info!(
+            "MakeResident (VICTORY_WAIT_RESIDENT=0: off), since start: {n} calls, {:.1} ms total, max {:.1} ms",
+            STATS[1].load(Ordering::Relaxed) as f64 / 1000.0,
+            STATS[2].load(Ordering::Relaxed) as f64 / 1000.0
+        );
+    }
+    res
 }
 
 /// Low-memory mode (`VICTORY_LOW_MEM=1`) for 6 GB VRAM / 16 GB RAM machines:
@@ -226,7 +295,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    let interval = if low_mem() { 500 } else { 1000 };
+    let tight = memory_tight();
+    let interval = if low_mem() || tight { 500 } else { 1000 };
     if now < last + interval
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -237,7 +307,13 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    if tight {
+        crate::texture::trim_spare();
+    }
     crate::resource::let_go_idle();
+    if tight || memory_tight() {
+        crate::resource::evict_lru_placed(256 << 20);
+    }
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -8791,7 +8867,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -8799,6 +8875,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9542,9 +9619,10 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .CreateCommittedResource(&heap, not_resident(), &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9624,7 +9702,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -9632,6 +9710,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9670,14 +9749,19 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    not_resident(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    resident(&self.device, b)
+                })
         };
         match made {
             Ok(()) => buffer,

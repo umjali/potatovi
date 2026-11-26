@@ -378,6 +378,22 @@ fn changed_slots(
     first.min(last)..last
 }
 
+/// Clears host view slots across all live shader-visible view heaps that point
+/// at placed texture memory `start`, returning `None` if any heap has an active
+/// draw-table reference to it. Used by the LRU VRAM evictor (`resource.rs`).
+#[cfg(windows)]
+pub(crate) fn evict_placed_slots(start: u64, frame: u64) -> Option<usize> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed in `Drop for Heap`).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            cleared += host.evict_placed_at(start, frame)?;
+        }
+    }
+    Some(cleared)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
