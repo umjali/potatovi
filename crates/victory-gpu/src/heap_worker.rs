@@ -30,7 +30,7 @@
 // than when the recording thread did it all; with a backlog it is earlier,
 // since the pass has the whole frame instead of a slice of it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::descriptor::Heap;
@@ -98,7 +98,23 @@ struct Ready {
 // by nobody until it is taken out.
 unsafe impl Send for Ready {}
 
+/// Maximum number of closed upload lists waiting in [`READY`] (~96 MiB of
+/// staging buffers). Bounding the queue prevents a fast low-LOD texture burst
+/// from piling up gigabytes of shared WDDM staging memory while the submitting
+/// thread is busy (which caused `0x887A0007` device removal on 16 GB hosts).
+const MAX_READY: usize = 2;
+
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
+static READY_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether host RAM or commit charge is too tight for background texture
+/// staging right now.
+fn memory_tight_for_worker() -> bool {
+    let Some((phys, commit)) = crate::host::available_memory() else {
+        return false;
+    };
+    phys < (256 << 20) || commit < (2048 << 20)
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -163,7 +179,9 @@ impl Batch {
         STATS[5].fetch_add(left, Relaxed);
         list.close();
         let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
-        lock(&READY).push(Ready { list, publish, _heap: heap });
+        let mut ready = lock(&READY);
+        ready.push(Ready { list, publish, _heap: heap });
+        READY_LEN.store(ready.len(), Relaxed);
     }
 }
 
@@ -181,7 +199,12 @@ pub(crate) fn take_ready() -> Vec<HostList> {
     if JOB.get().is_none() {
         return Vec::new();
     }
-    let ready = std::mem::take(&mut *lock(&READY));
+    let ready = {
+        let mut guard = lock(&READY);
+        let taken = std::mem::take(&mut *guard);
+        READY_LEN.store(0, Relaxed);
+        taken
+    };
     STATS[2].fetch_add(ready.len() as u64, Relaxed);
     ready
         .into_iter()
@@ -251,9 +274,10 @@ pub(crate) fn urgent() -> MutexGuard<'static, ()> {
     pass
 }
 
-/// Whether the worker is to stop where it is ([`urgent`]).
+/// Whether the worker is to stop where it is ([`urgent`], bounded ready queue
+/// full, or host memory tight).
 pub(crate) fn make_way() -> bool {
-    URGENT.load(Relaxed)
+    URGENT.load(Relaxed) || READY_LEN.load(Relaxed) >= MAX_READY || memory_tight_for_worker()
 }
 
 fn worker() {
@@ -270,6 +294,12 @@ fn worker() {
                 }
             }
         };
+        if READY_LEN.load(Relaxed) >= MAX_READY || memory_tight_for_worker() {
+            // Back off until the submitting thread drains READY or host RAM
+            // recovers; the next frame's `kick` will resume immediately.
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            continue;
+        }
         let started = std::time::Instant::now();
         {
             let _pass = lock(&PASS);
@@ -281,7 +311,7 @@ fn worker() {
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         // Whoever wants the pass now has it first.
-        while make_way() {
+        while URGENT.load(Relaxed) {
             std::thread::yield_now();
         }
     }

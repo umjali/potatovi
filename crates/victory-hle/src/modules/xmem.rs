@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -188,7 +188,22 @@ fn virtual_alloc(
         let start = if base.is_null() { at } else { base };
         on_commit(start as usize, size);
     }
-    if !at.is_null() && placeholder && constrained && flags & ADDRESS_32BIT != 0 {
+    // Track 32-bit placeholder reservations for Renderer Port 1 (`arrange`):
+    // GTA VI reserves its 185 MB 32-bit graphics heap with `kind = 0x42000`
+    // (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`, without `PAGES_64K`!), splits it
+    // into 5 placeholders, then maps all 185 MB from one `XMemAllocatePhysicalPages`
+    // section out of address order. Catch BOTH `PAGES_64K` and explicit
+    // `MEM_RESERVE_PLACEHOLDER` reservations here!
+    let is_placeholder = placeholder || (kind & MEM_RESERVE_PLACEHOLDER != 0);
+    if !at.is_null() && is_placeholder && constrained && flags & ADDRESS_32BIT != 0 {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            mb = size >> 20,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "renderer port 1: tracked 32-bit placeholder reservation"
+        );
         LOW_RESERVATIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -504,7 +519,35 @@ fn split_late() -> bool {
 
 const PAGE: usize = 64 << 10;
 
-struct Section(HANDLE);
+struct Section {
+    handle: HANDLE,
+    pages: usize,
+    /// One bit per 64 KiB slice: set once that slice has been committed or
+    /// mapped (so [`arrange`] only swaps untouched fresh slices).
+    touched: Box<[AtomicU64]>,
+}
+
+impl Section {
+    fn new(handle: HANDLE, pages: usize) -> Self {
+        let words = pages.div_ceil(64);
+        let touched = (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        Section { handle, pages, touched }
+    }
+
+    fn is_touched(&self, index: usize) -> bool {
+        self.touched
+            .get(index / 64)
+            .is_none_or(|w| (w.load(Ordering::Acquire) >> (index % 64)) & 1 != 0)
+    }
+
+    fn mark_touched(&self, start: usize, count: usize) {
+        for idx in start..start.saturating_add(count) {
+            if let Some(w) = self.touched.get(idx / 64) {
+                w.fetch_or(1u64 << (idx % 64), Ordering::Release);
+            }
+        }
+    }
+}
 
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
@@ -514,7 +557,7 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -545,10 +588,6 @@ struct Physical {
     /// card reads them and has them filled afterwards by DirectStorage,
     /// which writes through views of our own.
     shown: HashMap<(usize, usize), Vec<usize>>,
-    /// Number of 64 KiB pages per allocated section (`Arc::as_ptr(&section) as usize -> n`),
-    /// and slices already mapped/touched, for Renderer Port 1 (`VICTORY_PORT_CONSTANTS=1`).
-    section_pages: HashMap<usize, usize>,
-    touched: std::collections::HashSet<(usize, usize)>,
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -610,9 +649,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle));
+    let section = Arc::new(Section::new(handle, n));
     let mut physical = physical();
-    physical.section_pages.insert(Arc::as_ptr(&section) as usize, n);
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     for index in 0..n {
@@ -664,7 +702,7 @@ impl View {
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
-                slice.section.0,
+                slice.section.handle,
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -676,6 +714,9 @@ impl View {
         }
         let view = View { at, len };
         let committed = commit(at.Value as usize, len);
+        if committed {
+            slice.section.mark_touched(slice.index, n);
+        }
         victory_gpu::framelog::add(victory_gpu::framelog::T::DiskViews, 1);
         victory_gpu::framelog::add(victory_gpu::framelog::T::DiskViewUs, started.elapsed().as_micros() as u64);
         committed.then_some(view)
@@ -885,12 +926,21 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
     let Some(section) = pages.first().and_then(|p| physical.pages.get(p)).map(|s| s.section.clone()) else {
         return;
     };
-    let sec_key = Arc::as_ptr(&section) as usize;
-    if physical.section_pages.get(&sec_key).copied().unwrap_or(0) * PAGE != bytes
-        || !pages
-            .iter()
-            .all(|p| physical.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
-    {
+    let same_section = pages
+        .iter()
+        .all(|p| physical.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)));
+    if section.pages * PAGE < bytes || !same_section {
+        static SKIPPED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SKIPPED_LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                base = format_args!("{base:#x}"),
+                first = format_args!("{first:#x}"),
+                reservation_mb = bytes >> 20,
+                section_mb = (section.pages * PAGE) >> 20,
+                same_section,
+                "renderer port 1: arrange skipped (section smaller than reservation or mixed sections)"
+            );
+        }
         return;
     }
     let mut owner: HashMap<usize, usize> = physical
@@ -908,7 +958,7 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
         if have == want {
             continue;
         }
-        if physical.touched.contains(&(sec_key, have)) || physical.touched.contains(&(sec_key, want)) {
+        if section.is_touched(have) || section.is_touched(want) {
             ARRANGED[1].fetch_add(1, Relaxed);
             continue;
         }
@@ -971,13 +1021,8 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
                 })
             })
             .count();
-        let sec_key = Arc::as_ptr(&first.section) as usize;
-        let start_idx = first.index;
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
-        }
-        for k in 0..run {
-            physical.touched.insert((sec_key, start_idx + k));
         }
         i += run;
     }
@@ -1107,7 +1152,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         // SAFETY: acts only on a placeholder.
         let view = unsafe {
             MapViewOfFile3(
-                slice.section.0,
+                slice.section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1153,12 +1198,13 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    slice.section.mark_touched(slice.index, len.div_ceil(PAGE));
     let committed = std::time::Instant::now();
     add(T::RemapCommitUs, (committed - mapped).as_micros() as u64);
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     add(T::RemapNotesUs, committed.elapsed().as_micros() as u64);
     for k in 0..len.div_ceil(PAGE) {
         physical.shown.entry(slice.key(k)).or_default().push(base + k * PAGE);
@@ -1869,5 +1915,54 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn the_32_bit_heap_gets_its_slices_in_address_order() {
+        // Test BOTH `MEM_RESERVE | PAGES_64K` and `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`
+        // (kind 0x42000 — what GTA VI actually passes for its 185 MB 32-bit heap!).
+        for (kind, protect) in [
+            (MEM_RESERVE | PAGES_64K, PAGE_READWRITE),
+            (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS),
+        ] {
+            let base = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                4 * PAGE,
+                kind,
+                GRAPHICS | ADDRESS_32BIT,
+                protect,
+            );
+            assert!(!base.is_null() && (base as usize) < 1 << 32);
+            let pages = allocate(4);
+            let index = |number: usize| physical().pages.get(&number).map(|s| s.index);
+            let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+            // Map the upper half first with the first two pages, then the lower half.
+            {
+                let mut p = physical();
+                arrange(&mut p, at(2) as usize, &pages[..2]);
+            }
+            assert_eq!(XMemMapPhysicalPages(at(2), 2, pages.as_ptr()), at(2));
+            {
+                let mut p = physical();
+                arrange(&mut p, base as usize, &pages[2..]);
+            }
+            assert_eq!(XMemMapPhysicalPages(base, 2, pages[2..].as_ptr()), base);
+            assert_eq!(
+                [index(pages[0]), index(pages[1]), index(pages[2]), index(pages[3])],
+                [Some(2), Some(3), Some(0), Some(1)]
+            );
+            // Already mapped/touched: nothing moves anymore.
+            {
+                let mut p = physical();
+                arrange(&mut p, base as usize, &pages[..2]);
+            }
+            assert_eq!(index(pages[0]), Some(2));
+            // SAFETY: mapped read-write.
+            unsafe { at(3).cast::<u32>().write(7) };
+            assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+            assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+            // SAFETY: clean up placeholder reservation.
+            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        }
     }
 }

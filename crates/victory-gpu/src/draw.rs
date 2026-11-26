@@ -2386,7 +2386,7 @@ impl State {
         let mirror_ns = AtomicU64::new(0);
         let lookup_ns = AtomicU64::new(0);
         let workers = if work.len() >= 256 {
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 6))
         } else {
             1
         };
