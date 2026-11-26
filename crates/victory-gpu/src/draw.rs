@@ -2947,10 +2947,10 @@ impl State {
         }) << 20;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
-        // Rolling 1-second upload pacing cap (192 MiB/s) for general heap
-        // textures (`!only`) so rapid submissions during scene loads cannot
-        // burst 1.5–1.9 GB of upload buffers in 3 s and trigger 0x887A0006/7.
-        const MAX_STAGE_PER_SEC: u64 = 192 << 20;
+        // Rolling 1-second upload pacing cap (384 MiB/s) for general heap
+        // textures (`!only`) so scene-load backlogs (eyes, skin, lighting)
+        // drain rapidly without ever bursting 1.8 GB / 3 s and triggering TDR.
+        const MAX_STAGE_PER_SEC: u64 = 384 << 20;
         static SEC_EPOCH: AtomicU64 = AtomicU64::new(0);
         static SEC_SPENT: AtomicU64 = AtomicU64::new(0);
         let now_sec = crate::host::now_ms() / 1000;

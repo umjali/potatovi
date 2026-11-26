@@ -98,22 +98,24 @@ struct Ready {
 // by nobody until it is taken out.
 unsafe impl Send for Ready {}
 
-/// Maximum number of closed upload lists waiting in [`READY`] (~96 MiB of
+/// Maximum number of closed upload lists waiting in [`READY`] (~192 MiB of
 /// staging buffers). Bounding the queue prevents a fast low-LOD texture burst
-/// from piling up gigabytes of shared WDDM staging memory while the submitting
-/// thread is busy (which caused `0x887A0007` device removal on 16 GB hosts).
-const MAX_READY: usize = 2;
+/// from piling up gigabytes of shared WDDM staging memory while keeping
+/// streaming fast enough for eye/skin/lighting textures.
+const MAX_READY: usize = 4;
 
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 static READY_LEN: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether host RAM or commit charge is too tight for background texture
-/// staging right now.
+/// Whether system commit charge is critically low for background texture
+/// staging right now. (Do NOT gate on Windows "free physical RAM": Windows 11
+/// normally keeps free RAM < 256 MiB via standby cache, which starved the
+/// texture queue of 38k textures including Lucia's eyes & body lighting.)
 fn memory_tight_for_worker() -> bool {
-    let Some((phys, commit)) = crate::host::available_memory() else {
+    let Some((_, commit)) = crate::host::available_memory() else {
         return false;
     };
-    phys < (256 << 20) || commit < (2048 << 20)
+    commit < (2048 << 20)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -274,10 +276,10 @@ pub(crate) fn urgent() -> MutexGuard<'static, ()> {
     pass
 }
 
-/// Whether the worker is to stop where it is ([`urgent`], bounded ready queue
-/// full, or host memory tight).
+/// Whether the worker is to stop where it is ([`urgent`] or bounded ready queue
+/// full). Kept lock-free and syscall-free since `heap_textures` polls it per slot.
 pub(crate) fn make_way() -> bool {
-    URGENT.load(Relaxed) || READY_LEN.load(Relaxed) >= MAX_READY || memory_tight_for_worker()
+    URGENT.load(Relaxed) || READY_LEN.load(Relaxed) >= MAX_READY
 }
 
 fn worker() {
