@@ -75,6 +75,9 @@ $env:VICTORY_PIPELINE_WORKERS = "4"
 
 # Ocean height read-back so boats float properly
 $env:VICTORY_TEXTURE_BACK = "1"
+# Prevent VICTORY_RELAY=2 race with VICTORY_TEXTURE_BACK=1 (0x887A0007 on gameplay transition)
+$env:VICTORY_RELAY = "0"
+$env:VICTORY_LATE_WAIT = "2"
 
 if ($RayTracing) {
     $env:VICTORY_BVH_BUILDER = "1"
