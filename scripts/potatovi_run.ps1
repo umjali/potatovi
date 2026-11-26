@@ -63,12 +63,12 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LEVELS_MIN_KB            = "256"
     $env:VICTORY_CARD_BUFFERS_MB          = "256"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
-    $env:VICTORY_TEXTURE_BUDGET_MB        = "3200"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "95"
-    $env:VICTORY_TEXTURE_STAGE_MB         = "512"
-    $env:VICTORY_TEXTURE_STAGE_MS         = "500"
-    $env:VICTORY_EARLY_TEXTURES_MS        = "50"
-    $env:VICTORY_BAKE_TEXTURES_MS         = "6000"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "1800"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "92"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "192"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "200"
+    $env:VICTORY_EARLY_TEXTURES_MS        = "30"
+    $env:VICTORY_BAKE_TEXTURES_MS         = "4000"
     $env:VICTORY_TEXTURE_CATCHUP          = "1"
     $env:VICTORY_REUPLOAD_WHEN_FULL       = "1"
     $env:VICTORY_HEAP_RECHECK             = "1"
@@ -118,7 +118,7 @@ Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object {
 }
 $banner.Add("========================================================================")
 
-$banner | Set-Content -Path $Log -Encoding UTF8
+$banner | Set-Content -Path $Log -Encoding Unicode
 foreach ($line in $banner) { Write-Host $line -ForegroundColor Cyan }
 
 $PSNativeCommandUseErrorActionPreference = $false
