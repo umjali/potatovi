@@ -1335,7 +1335,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).0 } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1347,12 +1347,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 texture = reserved;
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
+        let (texture, transient_oom) = match texture {
+            Some(texture) => (Some(texture), false),
             None => host_texture(&r.desc, r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // Never permanently poison a texture on transient E_OUTOFMEMORY:
+            // keep `refused = false` so the upload queue retries once memory frees.
+            if !transient_oom {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1405,6 +1409,22 @@ pub(crate) fn host_made<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// Active character/decoration bake passes (`draw.rs` `early_textures`):
+/// while non-zero, [`room`] stays true so skin/face/decoration textures and
+/// their on-demand mip tiles are never refused and baked permanently black.
+#[cfg(windows)]
+static BAKE_PRIORITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+pub(crate) fn set_bake_priority(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if on {
+        BAKE_PRIORITY.fetch_add(1, Relaxed);
+    } else {
+        let _ = BAKE_PRIORITY.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+    }
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to `FLOOR` bytes of them, beyond that while the card's memory in use
@@ -1415,6 +1435,9 @@ pub(crate) fn host_made<'a>(
 #[cfg(windows)]
 pub(crate) fn room() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    if BAKE_PRIORITY.load(Relaxed) > 0 {
+        return true;
+    }
     const FLOOR: u64 = 2 << 30;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1426,6 +1449,12 @@ pub(crate) fn room() -> bool {
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
+        // Guard against hard system RAM exhaustion even with an explicit texture budget.
+        if crate::host::available_physical_ram()
+            .is_some_and(|avail| avail < (1u64 << 30))
+        {
+            return false;
+        }
         return filled < limit;
     }
     let low = crate::host::low_mem();
@@ -1445,7 +1474,8 @@ pub(crate) fn room() -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+            used + crate::shadow::card_room_kept() + targets_room_kept_for(budget)
+                < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1453,31 +1483,32 @@ pub(crate) fn room() -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
-///
-/// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
-/// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
-/// on, none of them idle (run 198's census). They are made with no room
-/// test, in the same frame as the card copies of title buffers (762 MB),
-/// after the texture queue has filled the card to its line with textures
-/// written while the world loaded (7.3 GB of them at the first world frame
-/// of run 193, of which 2.3 GB were let go again within 13 seconds). The
-/// card then stood at 99 to 100.5 % of its budget, buffer copies were
-/// turned down for good (31 of 95 made: the frame 355 ms where 95 give
-/// 238), and the queue was refused from the first world frame on. With
-/// their room kept, the queue stops that much earlier while the world
-/// loads and gets it back as the targets are made.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072 on >= 8 GiB cards,
+/// scaled to 35% of VRAM budget on smaller cards; 0: none) less what such
+/// copies hold now.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
+    let budget = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(u64::MAX, |[b, ..]| b);
+    targets_room_kept_for(budget)
+}
+
+#[cfg(windows)]
+fn targets_room_kept_for(budget: u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = match explicit {
+        Some(v) => v,
+        None if budget < (8u64 << 30) => (3072u64 << 20).min(budget / 100 * 35),
+        None => 3072 << 20,
+    };
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -2051,25 +2082,28 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> (Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>, bool) {
     host_texture_as(desc, state, clear, false)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// tiles level by level (`crate::tiles`). Returns `(texture, transient_oom)`
+/// so transient out-of-memory failures retry instead of permanently refusing.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> (Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>, bool) {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return (None, false);
     }
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else {
+        return (None, false);
+    };
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2150,15 +2184,18 @@ fn host_texture_as(
             )
         }
     };
+    const E_OUTOFMEMORY_HR: i32 = 0x8007_000Eu32 as i32;
+    let mut transient_oom = false;
     if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        transient_oom = e.code().0 == E_OUTOFMEMORY_HR;
+        tracing::warn!(error = %e, desc = ?d, reserved, transient_oom, "no host texture");
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    (texture, transient_oom)
 }
 
 /// The host copy of title texture `this` if it is made and was made

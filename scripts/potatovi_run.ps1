@@ -1,23 +1,21 @@
-﻿# PotatoVI — Low-End Compatibility Launcher (6 GB VRAM / 16 GB RAM, 100% Offline)
-# Reads game_dir / cache_dir / data_dir from victory.toml in the repo root by default.
+﻿# ============================================================================
+# PotatoVI Launcher v3.0 — Full Native LODs, Guaranteed Bake & Retry, RTX OFF
+# Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
+# ============================================================================
 param(
     [string]$Game = "",
+    [ValidateSet("visual", "baseline", "diag")]
+    [string]$Profile = "visual",
     [ValidateSet("series-x", "series-s")]
     [string]$Console = "series-x",
-    [string]$DisplayMode = "854x480",
-    [int]$MaxTexDim = 512,
-    [int]$VramBudgetMb = 5200,
-    [switch]$RayTracing,
-    [switch]$Diag,
+    [string]$DisplayMode = "",
     [switch]$Capture
 )
 
+$ErrorActionPreference = "Stop"
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Exe = if ($Diag) {
-    Join-Path $RepoRoot "target\diag\victory.exe"
-} else {
-    Join-Path $RepoRoot "target\release\victory.exe"
-}
+$Exe = Join-Path $RepoRoot "target\release\victory.exe"
 
 if (-not (Test-Path $Exe)) {
     Write-Error "Binary not found at $Exe. Build it first with: cargo build --release -p victory"
@@ -26,16 +24,18 @@ if (-not (Test-Path $Exe)) {
 
 # Read paths from victory.toml if -Game was not explicitly passed
 $TomlPath = Join-Path $RepoRoot "victory.toml"
-if (-not $Game -and (Test-Path $TomlPath)) {
+$CacheDir = $env:VICTORY_CACHE_DIR
+$DataDir  = $env:VICTORY_DATA_DIR
+if (Test-Path $TomlPath) {
     $toml = Get-Content $TomlPath -Raw
-    if ($toml -match "game_dir\s*=\s*['""]([^'""]+)['""]") {
+    if (-not $Game -and $toml -match "game_dir\s*=\s*['""]([^'""]+)['""]") {
         $Game = Join-Path $Matches[1] "game_scarlett_master.exe"
     }
-    if (-not $env:VICTORY_CACHE_DIR -and $toml -match "cache_dir\s*=\s*['""]([^'""]+)['""]") {
-        $env:VICTORY_CACHE_DIR = $Matches[1]
+    if (-not $CacheDir -and $toml -match "cache_dir\s*=\s*['""]([^'""]+)['""]") {
+        $CacheDir = $Matches[1]
     }
-    if (-not $env:VICTORY_DATA_DIR -and $toml -match "data_dir\s*=\s*['""]([^'""]+)['""]") {
-        $env:VICTORY_DATA_DIR = $Matches[1]
+    if (-not $DataDir -and $toml -match "data_dir\s*=\s*['""]([^'""]+)['""]") {
+        $DataDir = $Matches[1]
     }
 }
 
@@ -44,61 +44,50 @@ if (-not $Game -or -not (Test-Path $Game)) {
     exit 1
 }
 
-# Clear leftover switches so PotatoVI defaults apply cleanly
-foreach ($v in "VICTORY_KEYS", "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_CAPTURE_WORLD", "VICTORY_DUMP_TARGETS", "VICTORY_RELAY", "VICTORY_LATE_WAIT", "VICTORY_WIDE_BACK", "VICTORY_DISPLAY_MODE", "VICTORY_CARD_BUFFERS_MB", "VICTORY_CARD_BUFFERS_MIN_MB", "VICTORY_CARD_BUFFERS_MIN_KB", "VICTORY_CARD_HASH_LEN", "VICTORY_PIPELINE_WORKERS", "VICTORY_PIPELINE_NORMAL_PRIO", "VICTORY_GROUP_SYNC", "VICTORY_INDIRECT_GATHER", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_LEVELS_MIN_KB", "VICTORY_MAX_TEX_DIM", "VICTORY_VRAM_BUDGET_MB", "VICTORY_LOW_MEM", "VICTORY_TEXTURE_ROOM_PERCENT", "VICTORY_CARD_ROOM_FOR_TARGETS_MB", "VICTORY_JOIN_PARTS", "VICTORY_BACK_OWN_VIEW", "VICTORY_FAST_CORES", "VICTORY_FPS_COUNTER", "VICTORY_ASYNC_SUBMIT", "VICTORY_QUEUE2", "VICTORY_INDIRECT_WINDOW", "VICTORY_TEXTURE_NO_WAIT", "VICTORY_MERGE_GAP", "VICTORY_MERGE_RUNS", "VICTORY_STAGING_POOL", "VICTORY_COPY_PLAIN", "VICTORY_SHADER_OPT", "VICTORY_WINDOW_UPLOAD", "VICTORY_TEXTURE_BACK", "VICTORY_BVH_BUILDER", "VICTORY_KEEP_SNAPSHOTS_MB", "VICTORY_SWEEP", "VICTORY_CARD_REHASH_RUNS", "VICTORY_JOIN_COPIES", "VICTORY_PIPELINE_WAIT_MS", "VICTORY_D3D12_DRED") {
-    Remove-Item "Env:$v" -ErrorAction SilentlyContinue
-}
+# 1. Wipe EVERY VICTORY_* env var so zero stale flags leak
+Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
-# 1. Strict 100% offline isolation (blocks external network and loopback)
+if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
+if ($DataDir)  { $env:VICTORY_DATA_DIR  = $DataDir }
+
+# 2. Mandatory 100% offline isolation + FPS counter
 $env:VICTORY_NO_LOOPBACK = "1"
-
-# 2. Resolution & HUD FPS counter
-if ($DisplayMode) {
-    $env:VICTORY_DISPLAY_MODE = $DisplayMode
-}
 $env:VICTORY_FPS_COUNTER = "1"
 
-# 3. PotatoVI Low-End Memory Manager (6 GB VRAM / 16 GB RAM)
-$env:VICTORY_LOW_MEM = "1"
-if ($VramBudgetMb -gt 0) {
-    $env:VICTORY_VRAM_BUDGET_MB = "$VramBudgetMb"
-}
-$env:VICTORY_TEXTURE_ROOM_PERCENT = "94"
-$env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
-$env:VICTORY_LEVELS_ON_DEMAND = "1"
-$env:VICTORY_LEVELS_MIN_KB = "16"
-if ($MaxTexDim -gt 0) {
-    $env:VICTORY_MAX_TEX_DIM = "$MaxTexDim"
-}
-$env:VICTORY_BAKE_TEXTURES_MS = "5000"
-$env:VICTORY_EARLY_TEXTURES_MS = "2000"
-$env:VICTORY_KEEP_SNAPSHOTS_MB = "128"
-$env:VICTORY_PIPELINE_WORKERS = "4"
-# Indirect-light stand-in (lights shaded characters and interiors without RT cost)
-$env:VICTORY_AMBIENT = "0.8"
-
-# Ocean height read-back so boats float properly
-$env:VICTORY_TEXTURE_BACK = "1"
-# Prevent VICTORY_RELAY=2 race with VICTORY_TEXTURE_BACK=1 (0x887A0007 on gameplay transition)
-$env:VICTORY_RELAY = "0"
-$env:VICTORY_LATE_WAIT = "2"
-
-# 4. Safe CPU/GPU optimizations (cuts heap-pass, lookup, list-bind and hash bottlenecks)
-$env:VICTORY_CARD_REHASH_RUNS = "1"
-$env:VICTORY_CARD_HASH_LEN = "1"
-$env:VICTORY_CARD_HASH_WIDE = "1"
-$env:VICTORY_JOIN_COPIES = "1"
-$env:VICTORY_FAST_CORES = "1"
-$env:VICTORY_HEAP_PASS_MARKED = "1"
-$env:VICTORY_LIST_REUSE = "1"
-$env:VICTORY_LOOKUP_CACHE = "1"
-
-if ($RayTracing) {
-    $env:VICTORY_BVH_BUILDER = "1"
-}
-
-if ($Diag) {
-    $env:VICTORY_D3D12_DRED = "1"
+# 3. Profile configuration (RTX strictly OFF)
+if ($Profile -eq "visual" -or $Profile -eq "diag") {
+    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
+    $env:VICTORY_AMBIENT                  = "0.8"
+    $env:VICTORY_AMBIENT_AIR              = "1.5"
+    $env:VICTORY_LEVELS_ON_DEMAND         = "1"
+    $env:VICTORY_LEVELS_MIN_KB            = "256"
+    $env:VICTORY_CARD_BUFFERS_MB          = "256"
+    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "3200"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "95"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "512"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "500"
+    $env:VICTORY_EARLY_TEXTURES_MS        = "50"
+    $env:VICTORY_BAKE_TEXTURES_MS         = "6000"
+    $env:VICTORY_TEXTURE_CATCHUP          = "1"
+    $env:VICTORY_REUPLOAD_WHEN_FULL       = "1"
+    $env:VICTORY_HEAP_RECHECK             = "1"
+    $env:VICTORY_TEXTURE_BACK             = "1"
+    $env:VICTORY_RELAY                    = "0"
+    $env:VICTORY_LATE_WAIT                = "2"
+    $env:VICTORY_PIPELINE_WORKERS         = "4"
+    $env:VICTORY_HEAP_PASS_MARKED         = "1"
+    $env:VICTORY_LOOKUP_CACHE             = "1"
+    $env:VICTORY_LIST_REUSE               = "1"
+    $env:VICTORY_CARD_HASH_LEN            = "1"
+    $env:VICTORY_CARD_HASH_WIDE           = "1"
+    $env:VICTORY_JOIN_COPIES              = "1"
+    $env:VICTORY_FAST_CORES               = "1"
+    if ($Profile -eq "diag") {
+        $env:VICTORY_CARD_ACCOUNTING = "1"
+    }
+} elseif ($DisplayMode) {
+    $env:VICTORY_DISPLAY_MODE = $DisplayMode
 }
 
 if ($Capture) {
@@ -112,10 +101,25 @@ if ($Capture) {
 
 $LogDir = if ($env:VICTORY_DATA_DIR) { Split-Path -Parent $env:VICTORY_DATA_DIR } else { $RepoRoot }
 $Log = Join-Path $LogDir "potatovi-latest.log"
-$ModeLabel = if ($DisplayMode) { $DisplayMode } else { "3840x2160 (native)" }
-$RtLabel = if ($RayTracing) { "ON" } else { "OFF" }
 
-Write-Host "Starting PotatoVI ($Exe) | Res: $ModeLabel | MaxTex: ${MaxTexDim}px | RT: $RtLabel | Offline: ON"
-Write-Host "Log: $Log"
-& $Exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $Log
-Write-Host "Exited with $LASTEXITCODE"
+$exeItem = Get-Item $Exe
+$exeHash = (Get-FileHash $Exe -Algorithm SHA256).Hash.Substring(0, 12)
+$nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+
+$banner = New-Object System.Collections.Generic.List[string]
+$banner.Add("========================================================================")
+$banner.Add(" PotatoVI Launcher v3.0 - Start: $nowStr")
+$banner.Add(" Profile: $($Profile.ToUpper()) | Console: $Console | RTX: OFF (0)")
+$banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
+$banner.Add(" Active VICTORY_* variables:")
+Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object {
+    $banner.Add("   $($_.Name) = $($_.Value)")
+}
+$banner.Add("========================================================================")
+
+$banner | Set-Content -Path $Log -Encoding UTF8
+foreach ($line in $banner) { Write-Host $line -ForegroundColor Cyan }
+
+$ErrorActionPreference = "Continue"
+& $Exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $Log -Append
+Write-Host "Exited with $LASTEXITCODE" -ForegroundColor Yellow

@@ -70,6 +70,10 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// True while `State::early_textures` is uploading sources for a
+    /// character/decoration bake draw (`PS_BakeDecorations_*`): never refuses
+    /// textures for VRAM room and scans the full due queue.
+    static BAKE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -1969,7 +1973,15 @@ impl State {
         }
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some(budget));
+        if bake {
+            BAKE_ACTIVE.set(true);
+            crate::resource::set_bake_priority(true);
+        }
         self.heap_textures(list, heap, host);
+        if bake {
+            crate::resource::set_bake_priority(false);
+            BAKE_ACTIVE.set(false);
+        }
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -2095,7 +2107,8 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room();
+        let is_bake = BAKE_ACTIVE.get();
+        let mut room = is_bake || crate::resource::room();
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2122,7 +2135,7 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let (due, census) = host.texture_slots_due(frame, 4096);
+        let (due, census) = host.texture_slots_due(frame, if is_bake { 32768 } else { 4096 });
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -2277,10 +2290,9 @@ impl State {
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        // Held back briefly so the pass moves past blocked
+                        // slots without freezing them for 4 seconds.
+                        host.texture_slot_held(index, write, frame + (most / 4).max(4));
                         if refused > 1024 {
                             break;
                         }
@@ -2298,12 +2310,23 @@ impl State {
                     );
                 }
             }
-            let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+            let handle = heap.handle(index);
+            let had_texture = handle.and_then(crate::descriptor::view).is_some_and(|v| {
+                matches!(v, View::Placed(false, r, _) if r[0] != 1)
+                    || matches!(v, View::Shader(o, _) if crate::resource::buffer_bytes(o as This).is_none())
+            });
+            let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
-                    host.texture_slot_done(index, write, None);
+                    // Never drop a texture slot permanently if mirroring failed
+                    // transiently (e.g. E_OUTOFMEMORY): re-queue for retry.
+                    if view.is_none() && had_texture {
+                        host.texture_slot_later(index, write, frame, (most / 4).max(4));
+                    } else {
+                        host.texture_slot_done(index, write, None);
+                    }
                     continue;
                 }
             };
@@ -2365,7 +2388,7 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if !is_bake && room && since_asked >= 32 << 20 {
                 since_asked = 0;
                 room = crate::resource::room();
             }
