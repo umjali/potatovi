@@ -107,7 +107,9 @@ $LogDir = if ($env:VICTORY_DATA_DIR) { Split-Path -Parent $env:VICTORY_DATA_DIR 
 $Log = Join-Path $LogDir "potatovi-latest.log"
 
 $exeItem = Get-Item $Exe
-$exeHash = (Get-FileHash $Exe -Algorithm SHA256).Hash.Substring(0, 12)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fs = [System.IO.File]::OpenRead($Exe)
+try { $exeHash = ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').Substring(0, 12) } finally { $fs.Dispose(); $sha.Dispose() }
 $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
