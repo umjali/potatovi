@@ -2386,7 +2386,7 @@ impl State {
         let mirror_ns = AtomicU64::new(0);
         let lookup_ns = AtomicU64::new(0);
         let workers = if work.len() >= 256 {
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 6))
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
         } else {
             1
         };
@@ -2947,6 +2947,16 @@ impl State {
         }) << 20;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        // Rolling 1-second upload pacing cap (192 MiB/s) for general heap
+        // textures (`!only`) so rapid submissions during scene loads cannot
+        // burst 1.5–1.9 GB of upload buffers in 3 s and trigger 0x887A0006/7.
+        const MAX_STAGE_PER_SEC: u64 = 192 << 20;
+        static SEC_EPOCH: AtomicU64 = AtomicU64::new(0);
+        static SEC_SPENT: AtomicU64 = AtomicU64::new(0);
+        let now_sec = crate::host::now_ms() / 1000;
+        if SEC_EPOCH.swap(now_sec, Ordering::Relaxed) != now_sec {
+            SEC_SPENT.store(0, Ordering::Relaxed);
+        }
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
@@ -3083,7 +3093,10 @@ impl State {
                     once!("a skin-bake draw samples more than VICTORY_BAKE_SOURCES_MB of textures not on the card yet: the rest take their turn");
                     break;
                 }
-            } else if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            } else if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || SEC_SPENT.load(Ordering::Relaxed) >= MAX_STAGE_PER_SEC
+                || began.elapsed() > span
+            {
                 break;
             }
             let ahead = matches!(into, Into::Ahead(_));
@@ -3347,6 +3360,9 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if !only {
+                SEC_SPENT.fetch_add(bytes, Ordering::Relaxed);
+            }
             if let Into::Ahead(batch) = &mut into {
                 batch.uploaded(bytes);
             }

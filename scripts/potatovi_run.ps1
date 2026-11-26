@@ -75,7 +75,8 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_DIRTY_4K            = "1"
     $env:VICTORY_GATHER_SEGMENTS     = "1"
     $env:VICTORY_VIEWS_REMADE_QUIET  = "1"
-    $env:VICTORY_TEXTURE_CATCHUP     = "1"
+    $env:VICTORY_TEXTURE_CATCHUP     = "0"
+    $env:VICTORY_D3D12_BACKGROUND    = "0"
     $env:VICTORY_REUPLOAD_WHEN_FULL  = "1"
     $env:VICTORY_HEAP_RECHECK        = "1"
     $env:VICTORY_HEAP_RECHECK_EVERY  = "60"
@@ -113,14 +114,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_LEVELS_MIN_KB            = "64"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_LOW_MEM                  = "1"
-    $env:VICTORY_CARD_BUFFERS_MB          = "768"
-    $env:VICTORY_CARD_WINDOWS_MB          = "768"
-    $env:VICTORY_WINDOW_UPLOAD            = "1"
+    $env:VICTORY_CARD_BUFFERS_MB          = "448"
+    $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "512"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "82"
     $env:VICTORY_TEXTURE_STAGE_MB         = "96"
-    $env:VICTORY_TEXTURE_STAGE_MS         = "150"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "120"
     $env:VICTORY_STAGING_POOL_MB          = "64"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
@@ -132,14 +132,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_LEVELS_ON_DEMAND         = "1"
     $env:VICTORY_LEVELS_MIN_KB            = "256"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
-    $env:VICTORY_CARD_BUFFERS_MB          = "768"
-    $env:VICTORY_CARD_WINDOWS_MB          = "768"
-    $env:VICTORY_WINDOW_UPLOAD            = "1"
-    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "768"
+    $env:VICTORY_CARD_BUFFERS_MB          = "448"
+    $env:VICTORY_CARD_WINDOWS_MB          = "0"
+    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1800"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
-    $env:VICTORY_TEXTURE_STAGE_MB         = "160"
-    $env:VICTORY_TEXTURE_STAGE_MS         = "200"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "128"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "150"
     $env:VICTORY_STAGING_POOL_MB          = "96"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "96"
     if ($EffectiveProfile -eq "diag") {
@@ -152,13 +151,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_LEVELS_ON_DEMAND         = "1"
     $env:VICTORY_LEVELS_MIN_KB            = "256"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
-    $env:VICTORY_CARD_BUFFERS_MB          = "384"
+    $env:VICTORY_CARD_BUFFERS_MB          = "320"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1200"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "85"
-    $env:VICTORY_TEXTURE_STAGE_MB         = "128"
-    $env:VICTORY_TEXTURE_STAGE_MS         = "180"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "96"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "120"
     $env:VICTORY_STAGING_POOL_MB          = "64"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
 } elseif ($DisplayMode) {
@@ -185,7 +184,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v4.1 TURBO (PORT1 FIX + REBAR + BOUNDED WORKER + 6T) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v4.1.1 TURBO (PORT1 185MB + 192MB/s PACING + 4P-CORES) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
