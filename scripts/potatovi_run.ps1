@@ -56,8 +56,9 @@ $env:VICTORY_FPS_COUNTER = "1"
 # 3. Profile configuration (RTX strictly OFF)
 if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
-    $env:VICTORY_AMBIENT                  = "0.8"
+    $env:VICTORY_AMBIENT                  = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR              = "1.5"
+    $env:VICTORY_TEXTURE_GUARD            = "0"
     $env:VICTORY_LEVELS_ON_DEMAND         = "1"
     $env:VICTORY_LEVELS_MIN_KB            = "256"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
@@ -96,7 +97,9 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LIGHT_REFRESH            = "1"
     $env:VICTORY_SETTLE_ROOM              = "1"
     $env:VICTORY_RELAY                    = "2"
-    $env:VICTORY_LATE_WAIT                = "2"
+    $env:VICTORY_LATE_WAIT                = "3"
+    $env:VICTORY_ASYNC_SUBMIT             = "1"
+    $env:VICTORY_ASYNC_PRESENT            = "1"
     $env:VICTORY_TEXTURE_BACK             = "1"
     $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_HEAP_PASS_MARKED         = "1"
@@ -113,8 +116,9 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
 } elseif ($Profile -eq "low") {
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "640x360" }
     $env:VICTORY_VSYNC                    = "0"
-    $env:VICTORY_AMBIENT                  = "0.8"
+    $env:VICTORY_AMBIENT                  = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR              = "1.5"
+    $env:VICTORY_TEXTURE_GUARD            = "0"
     $env:VICTORY_BAKE_SOURCES             = "full"
     $env:VICTORY_BAKE_TEXTURES_MS         = "4000"
     $env:VICTORY_EARLY_TEXTURES_MS        = "30"
@@ -156,7 +160,9 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LIGHT_REFRESH            = "1"
     $env:VICTORY_SETTLE_ROOM              = "1"
     $env:VICTORY_RELAY                    = "2"
-    $env:VICTORY_LATE_WAIT                = "2"
+    $env:VICTORY_LATE_WAIT                = "3"
+    $env:VICTORY_ASYNC_SUBMIT             = "1"
+    $env:VICTORY_ASYNC_PRESENT            = "1"
     $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_HEAP_PASS_MARKED         = "1"
     $env:VICTORY_LOOKUP_CACHE             = "1"
