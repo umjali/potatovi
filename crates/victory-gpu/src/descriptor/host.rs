@@ -2713,9 +2713,28 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
+                    "constant buffer not 256-byte aligned on the host: copied to an aligned upload buffer"
                 );
-                return None;
+                let bytes = u64::from(size.next_multiple_of(256).max(256));
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; `read_into` guards
+                // against unmapped title addresses.
+                let slice = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    std::slice::from_raw_parts_mut(data, size as usize)
+                };
+                if !crate::host::read_into(address as usize as *const u8, slice) {
+                    return None;
+                }
+                // SAFETY: a live upload buffer.
+                let location = unsafe { buffer.GetGPUVirtualAddress() };
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: location,
+                    SizeInBytes: bytes as u32,
+                };
+                // SAFETY: a slot of our heap; the range lies in the upload buffer.
+                unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+                return Some(Some(buffer));
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,

@@ -143,7 +143,16 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     }
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
     // not measured; revisit once memory is emulated.
-    let (gpu_optimal, standard) = crate::console::current().title_memory();
+    // `VICTORY_VRAM_BUDGET_MB` caps `dedicated_video_memory` reported to the
+    // title (e.g. 5120 for 6 GB GPUs) while keeping the Series X profile.
+    let (mut gpu_optimal, standard) = crate::console::current().title_memory();
+    if let Some(mb) = std::env::var("VICTORY_VRAM_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&mb| mb >= 1024)
+    {
+        gpu_optimal = gpu_optimal.min(mb << 20);
+    }
     let description = AdapterDescription {
         name,
         vendor: AMD,

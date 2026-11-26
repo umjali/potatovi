@@ -1428,7 +1428,15 @@ pub(crate) fn room() -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
-    if filled < FLOOR {
+    let low = crate::host::low_mem();
+    let floor: u64 = if low { 512 << 20 } else { FLOOR };
+    if low
+        && crate::host::available_physical_ram()
+            .is_some_and(|avail| avail < (2u64 << 30))
+    {
+        return false;
+    }
+    if filled < floor {
         return true;
     }
     match crate::host::host().and_then(|h| h.video_memory()) {

@@ -120,26 +120,36 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Low-memory mode (`VICTORY_LOW_MEM=1`) for 6 GB VRAM / 16 GB RAM machines:
+/// tighter VRAM/RAM ceilings and faster idle eviction so WDDM never spills
+/// VRAM into system RAM or exhausts physical memory.
+pub(crate) fn low_mem() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOW_MEM").is_some_and(|v| v == "1"))
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
-    const NORMAL_MS: u64 = 5_000;
-    const MODERATE_MS: u64 = 2_500;
+    let low = low_mem();
+    let normal_ms: u64 = if low { 2_500 } else { 5_000 };
+    let moderate_ms: u64 = if low { 1_500 } else { 2_500 };
     const HIGH_MS: u64 = 1_000;
     let Some([budget, used, ..]) = video_memory else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if budget == 0 {
-        return NORMAL_MS;
+        return normal_ms;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    let (hi_pct, mod_pct) = if low { (70, 55) } else { (85, 75) };
+    if used_pct >= hi_pct {
         HIGH_MS
-    } else if used_pct >= 75 {
-        MODERATE_MS
+    } else if used_pct >= mod_pct {
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
 }
 
@@ -148,18 +158,20 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    let low = low_mem();
+    let normal_ms: u64 = if low { 4_000 } else { 10_000 };
+    let moderate_ms: u64 = if low { 2_500 } else { 5_000 };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
-    if avail < 2 * GIB {
+    let (hi_gib, mod_gib) = if low { (3, 5) } else { (2, 4) };
+    if avail < hi_gib * GIB {
         HIGH_MS
-    } else if avail < 4 * GIB {
-        MODERATE_MS
+    } else if avail < mod_gib * GIB {
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
 }
 
@@ -194,7 +206,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let interval = if low_mem() { 500 } else { 1000 };
+    if now < last + interval
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -2051,6 +2064,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The pipelines [`HostList::bind_pipeline`] kept, by address.
+    bound: std::collections::HashSet<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -6798,6 +6813,21 @@ impl HostList {
         }
     }
 
+    /// The list binds a pipeline: it and its root signature are kept until
+    /// the list is reset, and its name noted, the first time only (a kept
+    /// pipeline's address names no other).
+    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        {
+            let mut deferred = self.deferred();
+            if !deferred.bound.insert(pso.as_raw() as usize) {
+                return;
+            }
+            deferred.kept.push(pso.clone().into());
+            deferred.kept.push(root.clone().into());
+        }
+        self.used_pipeline(name);
+    }
+
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -8311,7 +8341,18 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // SyncInterval = 1 keeps flip-discard presentation synchronous with
+            // VBlank so older backbuffers do not ping-pong on screen.
+            // Set VICTORY_VSYNC=0 to restore immediate presentation.
+            static VSYNC: OnceLock<u32> = OnceLock::new();
+            let sync = *VSYNC.get_or_init(|| {
+                if std::env::var("VICTORY_VSYNC").is_ok_and(|v| v.trim() == "0") {
+                    0
+                } else {
+                    1
+                }
+            });
+            let _ = p.swap_chain.Present(sync, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

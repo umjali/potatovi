@@ -285,6 +285,64 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     host::terminate_process(process, code)
 }
 
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// Refuses spawning external child processes (e.g. external crash uploaders or browsers).
+pub extern "system" fn CreateProcessA(
+    app: *const u8,
+    cmd: *mut u8,
+    _pa: *const c_void,
+    _ta: *const c_void,
+    _inherit: i32,
+    _flags: u32,
+    _env: *const c_void,
+    _dir: *const u8,
+    _si: *const c_void,
+    _pi: *mut c_void,
+) -> i32 {
+    let target = if !app.is_null() {
+        narrow(app)
+    } else if !cmd.is_null() {
+        narrow(cmd)
+    } else {
+        String::new()
+    };
+    tracing::warn!(%target, "CreateProcessA blocked (offline isolation)");
+    host::set_last_error(ERROR_ACCESS_DENIED);
+    0
+}
+
+/// See [`CreateProcessA`].
+pub extern "system" fn CreateProcessW(
+    app: *const u16,
+    cmd: *mut u16,
+    _pa: *const c_void,
+    _ta: *const c_void,
+    _inherit: i32,
+    _flags: u32,
+    _env: *const c_void,
+    _dir: *const u16,
+    _si: *const c_void,
+    _pi: *mut c_void,
+) -> i32 {
+    let target = if !app.is_null() {
+        wide(app)
+    } else if !cmd.is_null() {
+        wide(cmd)
+    } else {
+        String::new()
+    };
+    tracing::warn!(%target, "CreateProcessW blocked (offline isolation)");
+    host::set_last_error(ERROR_ACCESS_DENIED);
+    0
+}
+
+/// Keeps crash files strictly local: drops Windows Error Reporting registration
+/// so WER never attaches dump files to Microsoft telemetry reports.
+pub extern "system" fn WerRegisterFile(_file: *const u16, _kind: u32, _flags: u32) -> i32 {
+    0 // S_OK
+}
+
 /// The pseudo handle of one of our modules: its address, never a real image.
 fn handle(m: &HleModule) -> *mut c_void {
     m as *const HleModule as *mut c_void
@@ -360,6 +418,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-windowserrorreporting-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
@@ -381,6 +440,9 @@ pub(crate) fn module() -> HleModule {
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
+            hle_export!(CreateProcessA),
+            hle_export!(CreateProcessW),
+            hle_export!(WerRegisterFile),
             hle_export!(SetUnhandledExceptionFilter),
         ],
     }

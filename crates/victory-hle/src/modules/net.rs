@@ -128,12 +128,25 @@ fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
     }
 }
 
+/// `VICTORY_NO_LOOPBACK=1` (or `true`) refuses even loopback sockets and HTTP
+/// connections, blocking local telemetry collectors, proxies, or IPC sockets.
+fn allow_loopback() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        !std::env::var("VICTORY_NO_LOOPBACK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
 fn loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+    allow_loopback() && ip.to_canonical().is_loopback()
 }
 
 /// `localhost` or a loopback literal (bracketed IPv6 too).
 fn loopback_name(name: &str) -> bool {
+    if !allow_loopback() {
+        return false;
+    }
     let bare = name.trim_start_matches('[').trim_end_matches(']');
     bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
 }
@@ -826,6 +839,29 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
     no_auto_proxy()
 }
 
+pub extern "system" fn CertGetCertificateChain(
+    _engine: Handle,
+    _cert: *const c_void,
+    _time: *const c_void,
+    _store: Handle,
+    _para: *const c_void,
+    flags: u32,
+    _reserved: *mut c_void,
+    chain: *mut *const c_void,
+) -> i32 {
+    const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
+    host!("crypt32.dll", "CertGetCertificateChain": extern "system" fn(Handle, *const c_void, *const c_void, Handle, *const c_void, u32, *mut c_void, *mut *const c_void) -> i32)(
+        _engine,
+        _cert,
+        _time,
+        _store,
+        _para,
+        flags | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+        _reserved,
+        chain,
+    )
+}
+
 /// Winsock imports by ordinal; the Winsock 1.1 numbers are fixed.
 fn ordinal(name: &'static str, f: usize) -> HleExport {
     HleExport { name, address: f }
@@ -834,7 +870,7 @@ fn ordinal(name: &'static str, f: usize) -> HleExport {
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "net",
-        dlls: &["ws2_32.dll", "winhttp.dll"],
+        dlls: &["ws2_32.dll", "winhttp.dll", "crypt32.dll"],
         exports: vec![
             hle_export!(connect),
             hle_export!(WSAConnect),
@@ -867,6 +903,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxyForUrlEx),
             hle_export!(WinHttpGetProxyForUrlEx2),
             hle_export!(WinHttpGetProxySettingsEx),
+            hle_export!(CertGetCertificateChain),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
@@ -1056,6 +1093,8 @@ mod tests {
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
+            } else if e.name.starts_with("Cert") {
+                "crypt32.dll"
             } else {
                 "ws2_32.dll"
             };

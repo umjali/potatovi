@@ -138,25 +138,43 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
+extern "system" fn port_changed_register(
+    _: This,
+    _queue: *const c_void,
+    _context: *mut c_void,
+    _callback: *const c_void,
+    out: *mut u64,
+) -> HRESULT {
+    put(out, token())
+}
+
+extern "system" fn security_info_wide_async(
+    _: This,
+    _url: *const u16,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+}
+
 static VTABLE: Methods<18> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    udp_port as *const (),             // 0x18
-    udp_port_async as *const (),       // 0x20
-    udp_port_result as *const (),      // 0x28
-    missing::<6> as *const (),         // 0x30 port changed
-    missing::<7> as *const (),         // 0x38
-    security_info_async as *const (),  // 0x40
-    security_info_size as *const (),   // 0x48
-    security_info_result as *const (), // 0x50
-    missing::<11> as *const (),        // 0x58 the same for UTF-16 URLs
-    missing::<12> as *const (),        // 0x60
-    missing::<13> as *const (),        // 0x68
-    verify_certificate as *const (),   // 0x70
-    connectivity_hint as *const (),    // 0x78
-    register as *const (),             // 0x80 hint changed (never)
-    unregister as *const (),           // 0x88
+    udp_port as *const (),                  // 0x18
+    udp_port_async as *const (),            // 0x20
+    udp_port_result as *const (),           // 0x28
+    port_changed_register as *const (),     // 0x30 port changed (never offline)
+    unregister as *const (),                // 0x38
+    security_info_async as *const (),       // 0x40
+    security_info_size as *const (),        // 0x48
+    security_info_result as *const (),      // 0x50
+    security_info_wide_async as *const (),  // 0x58 UTF-16 URLs: offline
+    security_info_size as *const (),        // 0x60
+    security_info_result as *const (),      // 0x68
+    verify_certificate as *const (),        // 0x70
+    connectivity_hint as *const (),         // 0x78
+    register as *const (),                  // 0x80 hint changed (never)
+    unregister as *const (),                // 0x88
 ]);
 
 #[cfg(test)]

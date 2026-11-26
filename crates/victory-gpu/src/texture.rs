@@ -978,8 +978,28 @@ impl Staging {
         let there = |from: u64, to: u64| {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
         };
+        // `VICTORY_MAX_TEX_DIM` (e.g. 256 or 128): skip high-resolution mip
+        // levels larger than this dimension so VRAM, CPU detiling and PCIe
+        // stay within 6 GB VRAM / 16 GB RAM budgets; `tiles::show_from`
+        // automatically clamps shader views to the first level kept.
+        static MAX_DIM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_dim = *MAX_DIM.get_or_init(|| {
+            std::env::var("VICTORY_MAX_TEX_DIM")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        });
         let mut held = 0u32;
         for (level, m) in mips.iter().enumerate().take(tail) {
+            if max_dim > 0
+                && level + 1 < mips.len()
+                && self
+                    .footprints
+                    .get(level)
+                    .is_some_and(|p| p.Footprint.Width.max(p.Footprint.Height) > max_dim)
+            {
+                continue;
+            }
             let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
             if level as u64 >= first && there(m.offset, end) {
                 held |= 1 << level;
@@ -988,6 +1008,16 @@ impl Staging {
         if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
             for level in tail..mips.len() {
                 if level as u64 >= first {
+                    held |= 1 << level;
+                }
+            }
+        }
+        // Fallback: if capping left no level at all (e.g. only mip 0 mapped),
+        // fall back to keeping the mapped levels so the texture does not go black.
+        if held == 0 && max_dim > 0 {
+            for (level, m) in mips.iter().enumerate().take(tail) {
+                let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
+                if level as u64 >= first && there(m.offset, end) {
                     held |= 1 << level;
                 }
             }
