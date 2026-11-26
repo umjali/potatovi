@@ -78,12 +78,18 @@ pub(crate) struct HostHeap {
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
     sampler: bool,
-    /// The record (view index and generation) each slot was last made from.
-    made: Mutex<Vec<u64>>,
+    /// The record (view index and generation) each slot was last made from,
+    /// sharded into [`KEPT_PIECES`] stripes so parallel recording threads and
+    /// `heap_buffers_marked` workers do not serialize on a single global mutex.
+    made: Vec<Mutex<Vec<u64>>>,
     /// The same, readable without the lock ([`heap_locks`]): written under
     /// the lock wherever `made` is, to 0 before a slot is made again and
     /// to its record only once the slot is made and kept.
     made_now: Vec<std::sync::atomic::AtomicU64>,
+    /// Lock-free bitmask of which secondary tables (`textures`, `placed`,
+    /// `buffers`) currently track each slot (`1`=texture, `2`=placed, `4`=buffer).
+    /// Lets `note_buffer` skip 3 global mutex locks on pure buffer slots.
+    slot_kind: Vec<std::sync::atomic::AtomicU8>,
     /// A fingerprint of the record each slot held when the pass over
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
@@ -1178,8 +1184,11 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
-            made: Mutex::new(vec![0; count as usize]),
+            made: (0..KEPT_PIECES)
+                .map(|_| Mutex::new(vec![0; count.div_ceil(KEPT_PIECES) as usize]))
+                .collect(),
             made_now: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            slot_kind: (0..count).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             kept: (0..KEPT_PIECES)
                 .map(|_| Mutex::new(vec![None; (count + extra).div_ceil(KEPT_PIECES) as usize]))
@@ -1572,8 +1581,8 @@ impl HostHeap {
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full. `made` first, then `kept`,
         // as `mirror` takes them.
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        made.get(index as usize).is_some_and(|&made| made != 0 && made == key)
+        let made = self.made[(index % KEPT_PIECES) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        made.get((index / KEPT_PIECES) as usize).is_some_and(|&made| made != 0 && made == key)
             && self.kept[(index % KEPT_PIECES) as usize]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1674,10 +1683,14 @@ impl HostHeap {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             placed.by_slot.iter().map(|(&slot, &start)| (slot, start)).collect()
         };
-        let keys: Vec<u64> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            slots.iter().map(|&(slot, _)| made.get(slot as usize).copied().unwrap_or(0)).collect()
-        };
+        let keys: Vec<u64> = slots
+            .iter()
+            .map(|&(slot, _)| {
+                self.made_now
+                    .get(slot as usize)
+                    .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
+            })
+            .collect();
         let queued: Vec<bool> = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             slots.iter().map(|&(slot, _)| textures.slots.contains_key(&slot)).collect()
@@ -1787,10 +1800,10 @@ impl HostHeap {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let mut remade = 0;
         for slot in slots {
-            let Some(&key) = made.get(slot as usize) else {
+            let made = self.made[(slot % KEPT_PIECES) as usize].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&key) = made.get((slot / KEPT_PIECES) as usize) else {
                 continue;
             };
             if key == 0 {
@@ -1845,13 +1858,9 @@ impl HostHeap {
             }
         }
         let mut cleared = 0usize;
-        {
-            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            for &slot in &slots {
-                if made.get(slot as usize).is_some_and(|&key| key != 0) {
-                    self.unmake(&mut made, slot);
-                    cleared += 1;
-                }
+        for &slot in &slots {
+            if self.unmake_slot(slot) {
+                cleared += 1;
             }
         }
         // Do NOT blindly re-queue evicted idle slots 8 frames later (that
@@ -1866,32 +1875,33 @@ impl HostHeap {
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
     /// keeps what it views). True if the slot was made.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if made.get(index as usize).is_none_or(|&key| key == 0) {
+        if !self.unmake_slot(index) {
             return false;
         }
-        self.unmake(&mut made, index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut [u64], index: u32) {
-        let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
-            return;
+    /// Makes host slot `index` null again under its own `made` stripe lock.
+    /// Returns true if the slot was previously made.
+    fn unmake_slot(&self, index: u32) -> bool {
+        let mut made = self.made[(index % KEPT_PIECES) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot_key) = made.get_mut((index / KEPT_PIECES) as usize) else {
+            return false;
         };
+        let key = std::mem::take(slot_key);
         if let Some(now) = self.made_now.get(index as usize) {
             now.store(0, std::sync::atomic::Ordering::Release);
         }
         if key == 0 {
-            return;
+            return false;
         }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
         }
         self.keep(index, None);
+        true
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
@@ -1996,25 +2006,40 @@ impl HostHeap {
     /// stale ([`Spans`]): out of the queue of textures already, their host
     /// slots are the caller's to make null (it holds `made`).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const KIND_TEXTURE: u8 = 1;
+        const KIND_PLACED: u8 = 2;
+        const KIND_BUFFER: u8 = 4;
         if self.sampler {
             return Vec::new();
         }
+        let kind_atom = self.slot_kind.get(index as usize);
+        let kind = kind_atom.map_or(KIND_TEXTURE | KIND_PLACED | KIND_BUFFER, |a| a.load(Relaxed));
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PLACED_TEXTURE_SLOTS.fetch_add(1, Relaxed);
                 true
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                OBJECT_TEXTURE_SLOTS.fetch_add(1, Relaxed);
                 true
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        if texture || (kind & KIND_TEXTURE) != 0 {
+            self.queue_texture(index, texture, seen, crate::frame::current());
+            if let Some(a) = kind_atom {
+                if texture {
+                    a.fetch_or(KIND_TEXTURE, Relaxed);
+                } else {
+                    a.fetch_and(!KIND_TEXTURE, Relaxed);
+                }
+            }
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -2030,8 +2055,7 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
-            use std::sync::atomic::Ordering::Relaxed;
+        let stale = if placed_view.is_some() || (kind & KIND_PLACED) != 0 {
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first))
@@ -2043,19 +2067,30 @@ impl HostHeap {
                     placed.rule = stale_rule();
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first);
+                    if let Some(a) = kind_atom {
+                        a.fetch_or(KIND_PLACED, Relaxed);
+                    }
                     stale
                 }
                 None => {
                     placed.forget(index);
+                    if let Some(a) = kind_atom {
+                        a.fetch_and(!KIND_PLACED, Relaxed);
+                    }
                     Vec::new()
                 }
             }
+        } else {
+            Vec::new()
         };
         if !stale.is_empty() {
-            STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            STALE[0].fetch_add(stale.len() as u64, Relaxed);
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &slot in &stale {
                 textures.remove(slot);
+                if let Some(a) = self.slot_kind.get(slot as usize) {
+                    a.fetch_and(!KIND_TEXTURE, Relaxed);
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -2066,14 +2101,30 @@ impl HostHeap {
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            buffers.insert(index);
+            if (kind & KIND_BUFFER) == 0 {
+                let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                buffers.insert(index);
+                if let Some(a) = kind_atom {
+                    a.fetch_or(KIND_BUFFER, Relaxed);
+                }
+            }
             true
+        } else if (kind & KIND_BUFFER) != 0 {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = buffers.remove(&index);
+            if let Some(a) = kind_atom {
+                a.fetch_and(!KIND_BUFFER, Relaxed);
+            }
+            removed
         } else {
-            buffers.remove(&index)
+            false
         };
-        if was {
+        // Only enqueue into `self.changed` when the title wrote the descriptor
+        // (`!seen`). When `heap_buffers_marked` mirrors a slot (`seen == true`),
+        // re-inserting it into `self.changed` made the next frame re-process
+        // all 13,000+ unchanged slots over and over.
+        if was && !seen {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2503,114 +2554,124 @@ impl HostHeap {
             mirror_how(MIRROR_FAST);
             return Some(view);
         }
-        let mut made = locked(&self.made, 4);
-        #[cfg(feature = "diagnostics")]
-        let held = Held::start(for_draw);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let Some(view) = view else {
-            // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+        let mut stale_to_unmake: Vec<u32> = Vec::new();
+        let result = {
+            let mut made = locked(&self.made[(index % KEPT_PIECES) as usize], 4);
+            let at = (index / KEPT_PIECES) as usize;
             #[cfg(feature = "diagnostics")]
-            mirror_how(MIRROR_NOT_VIEW);
-            if made[index as usize] != 0 {
+            let held = Held::start(for_draw);
+            let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+            let Some(view) = view else {
+                // Not a view of ours (never written, or of a resource the
+                // title released): nothing to read.
+                #[cfg(feature = "diagnostics")]
+                mirror_how(MIRROR_NOT_VIEW);
+                if made[at] != 0 {
+                    #[cfg(feature = "diagnostics")]
+                    held.slot_changed();
+                    made[at] = 0;
+                    self.made_now[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                    self.make_null(index);
+                    let _ = self.note_buffer(index, None, false);
+                } else if for_draw {
+                    // Left for later and stale since: out of the sets and the stride table.
+                    let _ = self.note_buffer(index, None, false);
+                }
+                return None;
+            };
+            if made[at] != key {
                 #[cfg(feature = "diagnostics")]
                 held.slot_changed();
-                made[index as usize] = 0;
+                // Being made again: not "made" to a reader without the lock
+                // until it is (the store after `keep` below).
                 self.made_now[index as usize].store(0, std::sync::atomic::Ordering::Release);
-                self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
-            }
-            return None;
-        };
-        if made[index as usize] != key {
-            #[cfg(feature = "diagnostics")]
-            held.slot_changed();
-            // Being made again: not "made" to a reader without the lock
-            // until it is (the store after `keep` below).
-            self.made_now[index as usize].store(0, std::sync::atomic::Ordering::Release);
-            // Views of other textures in the memory this one describes
-            // are stale: their host slots read nothing from here on, and
-            // let go of the host copies they held.
-            #[cfg(feature = "diagnostics")]
-            let noting = std::time::Instant::now();
-            for stale in self.note_buffer(index, Some(&view), for_draw) {
-                if stale != index {
-                    self.unmake(&mut made, stale);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if mirror_timing() {
-                MIRROR_US[0].fetch_add(noting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-            // A view of a texture object that has no host copy yet waits
-            // for it, as buffer views wait for a draw: the slot is made
-            // when the texture is first used (`super::make_waiting`), or
-            // here when a draw reads the slot through a table.
-            let waiting = if for_draw { None } else { view.waiting_texture() };
-            if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
-            }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            // Another view of the placed texture the slot shows already (a
-            // title that streams a texture in writes its view again with
-            // more mips each time some arrive): the slot goes on showing
-            // the old view until a draw or the texture pass makes the new
-            // one and uploads what it shows. Made null here, the texture
-            // read as nothing for as long as it waited in the queue, every
-            // time it got sharper.
-            if later
-                && keep_views()
-                && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
-                    .is_some_and(|old| same_placed_texture(&old, &view))
-            {
-                KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Views of other textures in the memory this one describes
+                // are stale: their host slots read nothing from here on, and
+                // let go of the host copies they held (unmade after releasing
+                // this stripe's lock to avoid nested stripe locks).
                 #[cfg(feature = "diagnostics")]
-                mirror_how(MIRROR_KEPT);
-                // The slot goes on showing what it was made from.
-                self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
-                return Some(view);
-            }
-            made[index as usize] = if later { 0 } else { key };
-            #[cfg(feature = "diagnostics")]
-            mirror_how(if later { MIRROR_LATER } else { MIRROR_MADE });
-            #[cfg(feature = "diagnostics")]
-            let creating = std::time::Instant::now();
-            let kept = if later {
-                None
+                let noting = std::time::Instant::now();
+                stale_to_unmake = self.note_buffer(index, Some(&view), for_draw);
+                #[cfg(feature = "diagnostics")]
+                if mirror_timing() {
+                    MIRROR_US[0].fetch_add(noting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                // A view of a texture object that has no host copy yet waits
+                // for it, as buffer views wait for a draw: the slot is made
+                // when the texture is first used (`super::make_waiting`), or
+                // here when a draw reads the slot through a table.
+                let waiting = if for_draw { None } else { view.waiting_texture() };
+                if let Some(texture) = waiting {
+                    super::wait_for(texture, handle);
+                }
+                let later = !for_draw && (view.is_buffer() || waiting.is_some());
+                // Another view of the placed texture the slot shows already (a
+                // title that streams a texture in writes its view again with
+                // more mips each time some arrive): the slot goes on showing
+                // the old view until a draw or the texture pass makes the new
+                // one and uploads what it shows. Made null here, the texture
+                // read as nothing for as long as it waited in the queue, every
+                // time it got sharper.
+                if later
+                    && keep_views()
+                    && view_at(made[at] as u32, (made[at] >> 32) as u32)
+                        .is_some_and(|old| same_placed_texture(&old, &view))
+                {
+                    KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    mirror_how(MIRROR_KEPT);
+                    // The slot goes on showing what it was made from.
+                    self.made_now[index as usize].store(made[at], std::sync::atomic::Ordering::Release);
+                    Some(view)
+                } else {
+                    made[at] = if later { 0 } else { key };
+                    #[cfg(feature = "diagnostics")]
+                    mirror_how(if later { MIRROR_LATER } else { MIRROR_MADE });
+                    #[cfg(feature = "diagnostics")]
+                    let creating = std::time::Instant::now();
+                    let kept = if later {
+                        None
+                    } else {
+                        make(&view, self.cpu(index))
+                    };
+                    if kept.is_none() && !self.sampler {
+                        null_for(&view, self.cpu(index));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    let keeping = std::time::Instant::now();
+                    self.keep(index, kept.flatten());
+                    #[cfg(feature = "diagnostics")]
+                    if mirror_timing() {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        MIRROR_US[1].fetch_add((keeping - creating).as_micros() as u64, Relaxed);
+                        MIRROR_US[2].fetch_add(keeping.elapsed().as_micros() as u64, Relaxed);
+                    }
+                    // After the slot is made and kept: a reader without the lock
+                    // takes the record as made only once it is.
+                    self.made_now[index as usize].store(made[at], std::sync::atomic::Ordering::Release);
+                    Some(view)
+                }
             } else {
-                make(&view, self.cpu(index))
-            };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.cpu(index));
+                #[cfg(feature = "diagnostics")]
+                mirror_how(MIRROR_SAME);
+                Some(view)
             }
-            #[cfg(feature = "diagnostics")]
-            let keeping = std::time::Instant::now();
-            self.keep(index, kept.flatten());
-            #[cfg(feature = "diagnostics")]
-            if mirror_timing() {
-                use std::sync::atomic::Ordering::Relaxed;
-                MIRROR_US[1].fetch_add((keeping - creating).as_micros() as u64, Relaxed);
-                MIRROR_US[2].fetch_add(keeping.elapsed().as_micros() as u64, Relaxed);
+        };
+        for stale in stale_to_unmake {
+            if stale != index {
+                self.unmake_slot(stale);
             }
-            // After the slot is made and kept: a reader without the lock
-            // takes the record as made only once it is.
-            self.made_now[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
         }
-        #[cfg(feature = "diagnostics")]
-        mirror_how(MIRROR_SAME);
-        Some(view)
+        result
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
-        self.made
+        self.made[(index % KEPT_PIECES) as usize]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
+            .get((index / KEPT_PIECES) as usize)
             .is_some_and(|&key| key != 0)
     }
 
@@ -2670,10 +2731,14 @@ impl HostHeap {
             placed.by_slot.iter().map(|(&slot, &start)| (slot, start)).collect()
         };
         // The keys, then the queue, each under its own lock alone.
-        let keys: Vec<u64> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            slots.iter().map(|&(slot, _)| made.get(slot as usize).copied().unwrap_or(0)).collect()
-        };
+        let keys: Vec<u64> = slots
+            .iter()
+            .map(|&(slot, _)| {
+                self.made_now
+                    .get(slot as usize)
+                    .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
+            })
+            .collect();
         // 0 not queued, 1 held, 2 waiting for memory, 3 other.
         let queued: Vec<u8> = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());

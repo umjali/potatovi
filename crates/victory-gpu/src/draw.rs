@@ -2354,9 +2354,8 @@ impl State {
         // their last look (a view written again as it was).
         let mut same = 0u64;
         let mut skipped = 0u64;
-        let mut shadow_cache: std::collections::HashMap<(u64, u64), Option<std::sync::Arc<crate::shadow::Shadow>>> =
-            std::collections::HashMap::with_capacity(128);
-        for (n, &index) in slots.iter().enumerate() {
+        let mut work: Vec<(u32, u64, [u32; 3], Option<u32>)> = Vec::new();
+        for &index in &slots {
             let Some(handle) = heap.handle(index) else {
                 ranges.forget(index);
                 continue;
@@ -2374,42 +2373,94 @@ impl State {
             }
             let entry = crate::descriptor::record_entry(record);
             same += u64::from(ranges.record_of(index) == Some(record));
-            ranges.forget(index);
-            let Some(view) = host.mirror(index, handle, true) else {
-                continue;
-            };
-            // Every 64 views while the device lives (a cheap query).
-            if alive
-                && n % 64 == 63
-                && let Some(why) = crate::descriptor::host::device_removed()
-            {
-                alive = false;
-                GONE.store(true, Ordering::Relaxed);
-                let last: Vec<String> = slots[n - 63..=n]
-                    .iter()
-                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                    .map(|s| s.chars().take(200).collect())
+            work.push((index, handle, record, entry));
+        }
+
+        enum SlotOutcome {
+            Empty,
+            Orphan,
+            Kept(std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+        }
+
+        let mirror_began = std::time::Instant::now();
+        let mirror_ns = AtomicU64::new(0);
+        let lookup_ns = AtomicU64::new(0);
+        let workers = if work.len() >= 256 {
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4))
+        } else {
+            1
+        };
+        let process_chunk = |chunk: &[(u32, u64, [u32; 3], Option<u32>)]| {
+            let mut shadow_cache: std::collections::HashMap<(u64, u64), Option<std::sync::Arc<crate::shadow::Shadow>>> =
+                std::collections::HashMap::with_capacity(128);
+            let mut out = Vec::with_capacity(chunk.len());
+            let mut m_ns = 0u64;
+            let mut l_ns = 0u64;
+            for &(index, handle, record, entry) in chunk {
+                let t0 = std::time::Instant::now();
+                let view = host.mirror(index, handle, true);
+                let t1 = std::time::Instant::now();
+                m_ns += (t1 - t0).as_nanos() as u64;
+                let Some(view) = view else {
+                    out.push((index, record, entry, SlotOutcome::Empty));
+                    continue;
+                };
+                let outcome = match crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache) {
+                    Some((shadow, address, len)) => {
+                        #[cfg(feature = "diagnostics")]
+                        if host.shows(index, &shadow.buffer) == Some(false) {
+                            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SlotOutcome::Kept(shadow, address, len)
+                    }
+                    None if crate::descriptor::host::buffer_range(&view).is_some_and(|(_, len)| len > 0) => {
+                        SlotOutcome::Orphan
+                    }
+                    None => SlotOutcome::Empty,
+                };
+                l_ns += t1.elapsed().as_nanos() as u64;
+                out.push((index, record, entry, outcome));
+            }
+            mirror_ns.fetch_add(m_ns, Ordering::Relaxed);
+            lookup_ns.fetch_add(l_ns, Ordering::Relaxed);
+            out
+        };
+
+        let results: Vec<Vec<(u32, [u32; 3], Option<u32>, SlotOutcome)>> = if workers == 1 {
+            vec![process_chunk(&work)]
+        } else {
+            let chunk_size = work.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = work
+                    .chunks(chunk_size)
+                    .map(|chunk| s.spawn(|| process_chunk(chunk)))
                     .collect();
-                tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
-                crate::host::log_removal_context();
-            }
-            // The copy the slot shows (`buffer_copy_cached`), using the
-            // pass-local cache to avoid thousands of global `shadow::find` locks.
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy_cached(&view, &mut shadow_cache) else {
-                // A buffer view whose memory has no host copy (yet): tried
-                // again every 16 passes. (Other views: left out until
-                // written, as in the other pass.)
-                if crate::descriptor::host::buffer_range(&view).is_some_and(|(_, len)| len > 0) {
-                    ranges.orphan(index, record, entry);
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
+        let after_mirror = std::time::Instant::now();
+        if alive
+            && !work.is_empty()
+            && let Some(why) = crate::descriptor::host::device_removed()
+        {
+            alive = false;
+            GONE.store(true, Ordering::Relaxed);
+            let last_idx = work.last().map_or(0, |w| w.0);
+            tracing::error!(why, slot = last_idx, "the host device went while buffer views of the heap were made");
+            crate::host::log_removal_context();
+        }
+        for chunk in results {
+            for (index, record, entry, outcome) in chunk {
+                ranges.forget(index);
+                match outcome {
+                    SlotOutcome::Empty => {}
+                    SlotOutcome::Orphan => ranges.orphan(index, record, entry),
+                    SlotOutcome::Kept(shadow, address, len) => {
+                        let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                        ranges.keep(index, key, &shadow, address, address + len, record, entry);
+                    }
                 }
-                continue;
-            };
-            #[cfg(feature = "diagnostics")]
-            if host.shows(index, &shadow.buffer) == Some(false) {
-                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
-            let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            ranges.keep(index, key, &shadow, address, address + len, record, entry);
         }
         let after_loop = std::time::Instant::now();
         let views = ranges.views() as u32;
@@ -2450,19 +2501,20 @@ impl State {
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        // Every 64 passes: exact breakdown of `heap_buffers_marked` (plan,
-        // slot mirror+lookup, span rebuild, refresh queue, and skipped slots).
-        static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        // Every 64 passes: exact wall-clock & per-phase breakdown of `heap_buffers_marked`.
+        static SEEN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
         SEEN[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         SEEN[2].fetch_add(same, Ordering::Relaxed);
         SEEN[3].fetch_add(skipped, Ordering::Relaxed);
         SEEN[4].fetch_add((after_plan - started).as_micros() as u64, Ordering::Relaxed);
-        SEEN[5].fetch_add((after_loop - after_plan).as_micros() as u64, Ordering::Relaxed);
-        SEEN[6].fetch_add((after_spans - after_loop).as_micros() as u64, Ordering::Relaxed);
-        SEEN[7].fetch_add((textures_began - after_spans).as_micros() as u64, Ordering::Relaxed);
+        SEEN[5].fetch_add((after_mirror - mirror_began).as_micros() as u64, Ordering::Relaxed);
+        SEEN[6].fetch_add(mirror_ns.load(Ordering::Relaxed) / 1000, Ordering::Relaxed);
+        SEEN[7].fetch_add(lookup_ns.load(Ordering::Relaxed) / 1000, Ordering::Relaxed);
+        SEEN[8].fetch_add((after_loop - after_mirror).as_micros() as u64, Ordering::Relaxed);
+        SEEN[9].fetch_add((textures_began - after_loop).as_micros() as u64, Ordering::Relaxed);
         if SEEN[0].fetch_add(1, Ordering::Relaxed) % 64 == 63 {
             tracing::info!(
-                "the marked pass over the heap's buffer views (last 64 passes): {} slots ({} same, {} fast-skipped); avg ms/pass: plan {:.1}, mirror+lookup {:.1}, spans {:.1}, refresh {:.1}; {} views kept",
+                "the marked pass over the heap's buffer views (last 64 passes): {} slots ({} same, {} fast-skipped); avg ms/pass: plan {:.1}, par-wall {:.1} (cpu mirror {:.1}, cpu lookup {:.1}), apply {:.1}, spans+refresh {:.1}; {} views kept",
                 SEEN[1].swap(0, Ordering::Relaxed),
                 SEEN[2].swap(0, Ordering::Relaxed),
                 SEEN[3].swap(0, Ordering::Relaxed),
@@ -2470,6 +2522,8 @@ impl State {
                 SEEN[5].swap(0, Ordering::Relaxed) as f64 / 64_000.0,
                 SEEN[6].swap(0, Ordering::Relaxed) as f64 / 64_000.0,
                 SEEN[7].swap(0, Ordering::Relaxed) as f64 / 64_000.0,
+                SEEN[8].swap(0, Ordering::Relaxed) as f64 / 64_000.0,
+                SEEN[9].swap(0, Ordering::Relaxed) as f64 / 64_000.0,
                 views,
             );
         }

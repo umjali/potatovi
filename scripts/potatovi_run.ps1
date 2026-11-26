@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v3.3 — Copy-Engine Queue2 + In-Flight Fetch + 64-Thread Hash + Fast Heap Pass
+# PotatoVI Launcher v3.4 — 64-Sharded Mirror + Parallel Heap Pass + Copy-Engine Queue2
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -64,10 +64,11 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_BAKE_SOURCES             = "full"
     $env:VICTORY_BAKE_TEXTURES_MS         = "4000"
     $env:VICTORY_EARLY_TEXTURES_MS        = "30"
-    $env:VICTORY_CARD_BUFFERS_MB          = "640"
+    $env:VICTORY_CARD_BUFFERS_MB          = "448"
     $env:VICTORY_CARD_BUFFERS_MIN_MB      = "1"
     $env:VICTORY_CARD_FETCH_INFLIGHT      = "1"
     $env:VICTORY_QUEUE2                   = "3"
+    $env:VICTORY_QUEUE2_LANDING_MB        = "32"
     $env:VICTORY_WIDE_BACK                = "1"
     $env:VICTORY_WIDE_MERGE               = "1"
     $env:VICTORY_BACK_OWN_VIEW            = "1"
@@ -123,18 +124,19 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LEVELS_MIN_KB            = "64"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_LOW_MEM                  = "1"
-    $env:VICTORY_CARD_BUFFERS_MB          = "640"
+    $env:VICTORY_CARD_BUFFERS_MB          = "448"
     $env:VICTORY_CARD_BUFFERS_MIN_MB      = "1"
     $env:VICTORY_CARD_FETCH_INFLIGHT      = "1"
     $env:VICTORY_QUEUE2                   = "3"
+    $env:VICTORY_QUEUE2_LANDING_MB        = "32"
     $env:VICTORY_WIDE_BACK                = "1"
     $env:VICTORY_WIDE_MERGE               = "1"
     $env:VICTORY_BACK_OWN_VIEW            = "1"
     $env:VICTORY_DIRTY_4K                 = "1"
     $env:VICTORY_GATHER_SEGMENTS          = "1"
-    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "768"
-    $env:VICTORY_TEXTURE_BUDGET_MB        = "768"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
+    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "512"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "82"
     $env:VICTORY_TEXTURE_STAGE_MB         = "96"
     $env:VICTORY_TEXTURE_STAGE_MS         = "150"
     $env:VICTORY_STAGING_POOL_MB          = "64"
@@ -188,7 +190,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v3.3 (QUEUE2 + INFLIGHT + 64T HASH + FAST HEAP) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v3.4 (SHARDED MIRROR + PARALLEL HEAP + QUEUE2) - Start: $nowStr")
 $banner.Add(" Profile: $($Profile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
