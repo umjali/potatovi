@@ -2348,7 +2348,7 @@ impl State {
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         // Of the slots looked at, those whose record is the one seen at
         // their last look (a view written again as it was).
@@ -2443,7 +2443,6 @@ impl State {
             && !work.is_empty()
             && let Some(why) = crate::descriptor::host::device_removed()
         {
-            alive = false;
             GONE.store(true, Ordering::Relaxed);
             let last_idx = work.last().map_or(0, |w| w.0);
             tracing::error!(why, slot = last_idx, "the host device went while buffer views of the heap were made");
@@ -2467,7 +2466,6 @@ impl State {
         // Per host copy, the span its picked views cover.
         let spans = ranges.spans();
         drop(kept);
-        let after_spans = std::time::Instant::now();
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh
         // (see the other pass).

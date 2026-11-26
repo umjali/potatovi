@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v3.4 — 64-Sharded Mirror + Parallel Heap Pass + Copy-Engine Queue2
+# PotatoVI Launcher v4.0 TURBO — Real Internal Render Scale + Port 1 Zero-Copy + AVX2 + 64-Shard Heap
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -55,7 +55,10 @@ $env:VICTORY_FPS_COUNTER = "1"
 
 # 3. Profile configuration (RTX strictly OFF)
 if ($Profile -eq "visual" -or $Profile -eq "diag") {
+    $env:VICTORY_OUTPUT                   = "1280x720"
+    $env:VICTORY_RENDER_SCALE             = "0.67"
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
+    $env:VICTORY_PORT_CONSTANTS           = "1"
     $env:VICTORY_AMBIENT                  = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR              = "1.5"
     $env:VICTORY_TEXTURE_GUARD            = "0"
@@ -97,9 +100,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LIGHT_REFRESH            = "1"
     $env:VICTORY_SETTLE_ROOM              = "1"
     $env:VICTORY_RELAY                    = "2"
-    $env:VICTORY_LATE_WAIT                = "3"
-    $env:VICTORY_ASYNC_SUBMIT             = "1"
-    $env:VICTORY_ASYNC_PRESENT            = "1"
+    $env:VICTORY_LATE_WAIT                = "2"
     $env:VICTORY_TEXTURE_BACK             = "1"
     $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_HEAP_PASS_MARKED         = "1"
@@ -114,8 +115,11 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
         $env:VICTORY_CARD_ACCOUNTING = "1"
     }
 } elseif ($Profile -eq "low") {
-    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "640x360" }
+    $env:VICTORY_OUTPUT                   = "1280x720"
+    $env:VICTORY_RENDER_SCALE             = "0.5"
+    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
     $env:VICTORY_VSYNC                    = "0"
+    $env:VICTORY_PORT_CONSTANTS           = "1"
     $env:VICTORY_AMBIENT                  = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR              = "1.5"
     $env:VICTORY_TEXTURE_GUARD            = "0"
@@ -160,9 +164,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LIGHT_REFRESH            = "1"
     $env:VICTORY_SETTLE_ROOM              = "1"
     $env:VICTORY_RELAY                    = "2"
-    $env:VICTORY_LATE_WAIT                = "3"
-    $env:VICTORY_ASYNC_SUBMIT             = "1"
-    $env:VICTORY_ASYNC_PRESENT            = "1"
+    $env:VICTORY_LATE_WAIT                = "2"
     $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_HEAP_PASS_MARKED         = "1"
     $env:VICTORY_LOOKUP_CACHE             = "1"
@@ -196,7 +198,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v3.4 (SHARDED MIRROR + PARALLEL HEAP + QUEUE2) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v4.0 TURBO (REAL SCALE + PORT1 IN-PLACE + AVX2 + 64-SHARD) - Start: $nowStr")
 $banner.Add(" Profile: $($Profile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

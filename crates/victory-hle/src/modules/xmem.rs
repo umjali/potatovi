@@ -188,6 +188,12 @@ fn virtual_alloc(
         let start = if base.is_null() { at } else { base };
         on_commit(start as usize, size);
     }
+    if !at.is_null() && placeholder && constrained && flags & ADDRESS_32BIT != 0 {
+        LOW_RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((at as usize, size));
+    }
     at
 }
 
@@ -539,6 +545,10 @@ struct Physical {
     /// card reads them and has them filled afterwards by DirectStorage,
     /// which writes through views of our own.
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// Number of 64 KiB pages per allocated section (`Arc::as_ptr(&section) as usize -> n`),
+    /// and slices already mapped/touched, for Renderer Port 1 (`VICTORY_PORT_CONSTANTS=1`).
+    section_pages: HashMap<usize, usize>,
+    touched: std::collections::HashSet<(usize, usize)>,
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -602,6 +612,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section(handle));
     let mut physical = physical();
+    physical.section_pages.insert(Arc::as_ptr(&section) as usize, n);
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     for index in 0..n {
@@ -841,6 +852,91 @@ pub extern "system" fn XMemMapPhysicalPages(
     mapped
 }
 
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
+/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+fn port_on() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// The title's reservations of 64 KiB pages for 32-bit graphics memory:
+/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
+static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Pages given another place in their section so far by [`arrange`], and
+/// the times it found a page that was not fresh.
+static ARRANGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Gives fresh physical page slices mapped into a 32-bit graphics reservation
+/// their section's slices in address order so the entire 185 MB heap is one
+/// contiguous section stretch and can be opened in place by `victory_gpu::port`.
+fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((first, bytes)) = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
+    else {
+        return;
+    };
+    let Some(section) = pages.first().and_then(|p| physical.pages.get(p)).map(|s| s.section.clone()) else {
+        return;
+    };
+    let sec_key = Arc::as_ptr(&section) as usize;
+    if physical.section_pages.get(&sec_key).copied().unwrap_or(0) * PAGE != bytes
+        || !pages
+            .iter()
+            .all(|p| physical.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
+    {
+        return;
+    }
+    let mut owner: HashMap<usize, usize> = physical
+        .pages
+        .iter()
+        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
+        .map(|(&number, s)| (s.index, number))
+        .collect();
+    let mut moved = 0u64;
+    for (i, number) in pages.iter().enumerate() {
+        let want = (base - first) / PAGE + i;
+        let Some(have) = physical.pages.get(number).map(|s| s.index) else {
+            continue;
+        };
+        if have == want {
+            continue;
+        }
+        if physical.touched.contains(&(sec_key, have)) || physical.touched.contains(&(sec_key, want)) {
+            ARRANGED[1].fetch_add(1, Relaxed);
+            continue;
+        }
+        if let Some(other) = owner.get(&want).copied()
+            && let Some(slice) = physical.pages.get_mut(&other)
+        {
+            slice.index = have;
+            owner.insert(have, other);
+        }
+        if let Some(slice) = physical.pages.get_mut(number) {
+            slice.index = want;
+        }
+        owner.insert(want, *number);
+        moved += 1;
+    }
+    if moved > 0 {
+        let all = ARRANGED[0].fetch_add(moved, Relaxed) + moved;
+        tracing::info!(
+            at = format_args!("{base:#x}"),
+            pages = pages.len(),
+            moved,
+            all,
+            not_fresh = ARRANGED[1].load(Relaxed),
+            "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
+        );
+    }
+}
+
 /// [`XMemMapPhysicalPages`] itself; the caller counts it for the frame log.
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     let base = address as usize;
@@ -856,6 +952,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    if port_on() {
+        arrange(&mut physical, base, pages);
+    }
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
@@ -872,8 +971,13 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
                 })
             })
             .count();
+        let sec_key = Arc::as_ptr(&first.section) as usize;
+        let start_idx = first.index;
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
+        }
+        for k in 0..run {
+            physical.touched.insert((sec_key, start_idx + k));
         }
         i += run;
     }
