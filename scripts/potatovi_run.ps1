@@ -83,10 +83,15 @@ $env:VICTORY_TEXTURE_BACK = "1"
 $env:VICTORY_RELAY = "0"
 $env:VICTORY_LATE_WAIT = "2"
 
-# 4. Safe CPU/GPU optimizations (cuts 1,000+ hash passes/frame without risking 0x887A0005)
+# 4. Safe CPU/GPU optimizations (cuts heap-pass, lookup, list-bind and hash bottlenecks)
 $env:VICTORY_CARD_REHASH_RUNS = "1"
+$env:VICTORY_CARD_HASH_LEN = "1"
+$env:VICTORY_CARD_HASH_WIDE = "1"
 $env:VICTORY_JOIN_COPIES = "1"
 $env:VICTORY_FAST_CORES = "1"
+$env:VICTORY_HEAP_PASS_MARKED = "1"
+$env:VICTORY_LIST_REUSE = "1"
+$env:VICTORY_LOOKUP_CACHE = "1"
 
 if ($RayTracing) {
     $env:VICTORY_BVH_BUILDER = "1"
