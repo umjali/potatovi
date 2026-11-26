@@ -41,7 +41,10 @@ Fork focado em **hardware low-end (GPUs de 6 GB VRAM e 16 GB RAM, incluindo lapt
 | `src/dxgi.rs` | **`VICTORY_VRAM_BUDGET_MB`** em `adapter_description()` (ex.: `4608` MB). | Informar ao *streaming manager* da engine um orçamento realista para 6 GB VRAM mantendo o perfil `series-x`. |
 | `src/descriptor/host.rs` | **CBV desalinhado seguro**: quando `gpu % 256 != 0` em `make(&View::Constant)`, copia os dados via `crate::host::read_into()` para um upload buffer alinhado em 256 bytes em vez de retornar `None` (descritor nulo). | Evitar que constant buffers desalinhados leiam zeros sem risco de `0xc0000005` em endereços não mapeados. |
 | `src/pipeline/make.rs` | **`VICTORY_PIPELINE_WORKERS`** (1–32) e **`VICTORY_PIPELINE_NORMAL_PRIO=1`**. | Permitir limitar workers em 16 GB RAM (ex.: `4` workers para evitar pico de memória durante compilação) sem deixar as threads famintas. |
-| `src/descriptor.rs`, `src/draw.rs`, `src/host.rs` | **Port de bind caches do `avatarmanz/VIctory-7900XTX`** (`ca1d519` Render Target Bind Cache + `ab86ef7` Pipeline Bind Cache por lista). | Reduzir chamadas redundantes de CPU/D3D12 por draw sem aumentar uso de RAM. |
+| `src/descriptor.rs`, `src/draw.rs`, `src/host.rs` | **Port de bind caches do `avatarmanz/VIctory-7900XTX`** (`ca1d519` Render Target Bind Cache + `ab86ef7` Pipeline Bind Cache por lista) + **`ambient.rs`** (`0a43566`, `VICTORY_AMBIENT` + `VICTORY_AMBIENT_AIR`). | Reduzir chamadas redundantes de CPU/D3D12 e restaurar luz indireta + remover véu de névoa interna sem custo de RTX. |
+| `src/resource.rs`, `src/draw.rs`, `src/texture.rs` | **Bake garantido (`BAKE_PRIORITY`), retry de `E_OUTOFMEMORY` e `mirror`, e escala de `targets_room_kept` em GPUs `< 8 GiB`**, além do merge de `upstream/main` até **`988aa41`** (fix de wraparound do anel de slots dinâmicos `4d0c634`, `VICTORY_CARD_SYNC_BATCH=1` `6aed078`, fix de Auto HDR `ca8ce8a` e saves `6a42ed2`). | Eliminar o deadlock de `room()` em 6 GB VRAM que deixava a pele da Lucia preta no bake e travava LODs na fila, e garantir retry sem perda na pipeline. |
+
+> **Guia de Erros do Console:** veja a auditoria completa de todos os `WARN`/erros do console, causas raiz e soluções cruzadas com `fxceless/victory-fork` e `VIctory-7900XTX` em [docs/console-errors-guide.md](docs/console-errors-guide.md).
 
 ### Camada HLE / Isolamento Offline (`crates/victory-hle`)
 

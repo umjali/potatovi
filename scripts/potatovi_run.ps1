@@ -81,6 +81,7 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     $env:VICTORY_LIST_REUSE               = "1"
     $env:VICTORY_CARD_HASH_LEN            = "1"
     $env:VICTORY_CARD_HASH_WIDE           = "1"
+    $env:VICTORY_CARD_SYNC_BATCH          = "1"
     $env:VICTORY_JOIN_COPIES              = "1"
     $env:VICTORY_FAST_CORES               = "1"
     if ($Profile -eq "diag") {
@@ -120,6 +121,7 @@ $banner.Add("===================================================================
 $banner | Set-Content -Path $Log -Encoding UTF8
 foreach ($line in $banner) { Write-Host $line -ForegroundColor Cyan }
 
+$PSNativeCommandUseErrorActionPreference = $false
 $ErrorActionPreference = "Continue"
-& $Exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $Log -Append
+& $Exe run $Game --execute --console $Console 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $Log -Append
 Write-Host "Exited with $LASTEXITCODE" -ForegroundColor Yellow
