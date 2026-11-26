@@ -5,8 +5,8 @@ param(
     [ValidateSet("series-x", "series-s")]
     [string]$Console = "series-x",
     [string]$DisplayMode = "854x480",
-    [int]$MaxTexDim = 256,
-    [int]$VramBudgetMb = 4608,
+    [int]$MaxTexDim = 512,
+    [int]$VramBudgetMb = 5200,
     [switch]$RayTracing,
     [switch]$Diag,
     [switch]$Capture
@@ -63,7 +63,7 @@ $env:VICTORY_LOW_MEM = "1"
 if ($VramBudgetMb -gt 0) {
     $env:VICTORY_VRAM_BUDGET_MB = "$VramBudgetMb"
 }
-$env:VICTORY_TEXTURE_ROOM_PERCENT = "90"
+$env:VICTORY_TEXTURE_ROOM_PERCENT = "94"
 $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
 $env:VICTORY_LEVELS_ON_DEMAND = "1"
 $env:VICTORY_LEVELS_MIN_KB = "16"
@@ -74,6 +74,8 @@ $env:VICTORY_BAKE_TEXTURES_MS = "5000"
 $env:VICTORY_EARLY_TEXTURES_MS = "2000"
 $env:VICTORY_KEEP_SNAPSHOTS_MB = "128"
 $env:VICTORY_PIPELINE_WORKERS = "4"
+# Indirect-light stand-in (lights shaded characters and interiors without RT cost)
+$env:VICTORY_AMBIENT = "0.8"
 
 # Ocean height read-back so boats float properly
 $env:VICTORY_TEXTURE_BACK = "1"
