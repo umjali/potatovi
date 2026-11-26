@@ -1193,6 +1193,26 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A title texture held alive ([`hold`]).
+#[cfg(windows)]
+pub(crate) struct Held(This);
+
+#[cfg(windows)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<Resource>(self.0);
+    }
+}
+
+/// Holds title texture `this` alive, for work on a thread the title knows
+/// nothing of. `None` if it is no texture, or is being released.
+#[cfg(windows)]
+pub(crate) fn hold(this: This) -> Option<Held> {
+    // A texture leaves the table before it is freed, under this lock.
+    let all = textures();
+    (all.contains(&(this as usize)) && crate::object::add_ref_alive(this)).then(|| Held(this))
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1453,7 +1473,7 @@ pub(crate) fn room() -> bool {
         return mem.is_none_or(|(phys, commit)| phys >= 1024 * MIB && commit >= 2048 * MIB);
     }
     // Always protect Windows physical RAM & commit charge so WDDM never collapses with 0x887A0007.
-    if mem.is_some_and(|(phys, commit)| phys < 1536 * MIB || commit < 4096 * MIB) {
+    if mem.is_some_and(|(phys, commit)| phys < 2048 * MIB || commit < 5120 * MIB) {
         evict_lru_placed(256 << 20);
         return false;
     }
@@ -1892,7 +1912,7 @@ pub(crate) fn evict_lru_placed(target_bytes: u64) -> u64 {
     static BUSY: AtomicBool = AtomicBool::new(false);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST_MS.load(Relaxed) + 250 {
+    if now < LAST_MS.load(Relaxed) + 1_000 {
         return 0;
     }
     if BUSY
@@ -1910,8 +1930,8 @@ pub(crate) fn evict_lru_placed(target_bytes: u64) -> u64 {
 #[cfg(windows)]
 fn evict_lru_placed_inner(target_bytes: u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    const MIN_IDLE_MS: u64 = 1_500;
-    const MIN_IDLE_FRAMES: u64 = 4;
+    const MIN_IDLE_MS: u64 = 4_000;
+    const MIN_IDLE_FRAMES: u64 = 10;
     // Phase 1: snapshot idle placed candidates without blocking any texture lock.
     // Placed textures live in `PLACED_TEXTURES` for the entire process lifetime,
     // so the raw `at` pointer remains valid after releasing `textures()`.
