@@ -4,7 +4,7 @@
 # ============================================================================
 param(
     [string]$Game = "",
-    [ValidateSet("visual", "baseline", "diag")]
+    [ValidateSet("visual", "low", "baseline", "diag")]
     [string]$Profile = "visual",
     [ValidateSet("series-x", "series-s")]
     [string]$Console = "series-x",
@@ -99,6 +99,52 @@ if ($Profile -eq "visual" -or $Profile -eq "diag") {
     if ($Profile -eq "diag") {
         $env:VICTORY_CARD_ACCOUNTING = "1"
     }
+} elseif ($Profile -eq "low") {
+    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "640x360" }
+    $env:VICTORY_VSYNC                    = "0"
+    $env:VICTORY_AMBIENT                  = "0.8"
+    $env:VICTORY_AMBIENT_AIR              = "1.5"
+    $env:VICTORY_BAKE_SOURCES             = "full"
+    $env:VICTORY_BAKE_TEXTURES_MS         = "4000"
+    $env:VICTORY_EARLY_TEXTURES_MS        = "30"
+    $env:VICTORY_TEXTURE_BACK             = "1"
+    $env:VICTORY_MAX_TEX_DIM              = "128"
+    $env:VICTORY_LEVELS_ON_DEMAND         = "1"
+    $env:VICTORY_LEVELS_MIN_KB            = "64"
+    $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
+    $env:VICTORY_LOW_MEM                  = "1"
+    $env:VICTORY_CARD_BUFFERS_MB          = "512"
+    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "768"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "768"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "96"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "150"
+    $env:VICTORY_STAGING_POOL_MB          = "64"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
+    $env:VICTORY_VIEWS_REMADE_QUIET       = "1"
+    $env:VICTORY_TEXTURE_CATCHUP          = "1"
+    $env:VICTORY_REUPLOAD_WHEN_FULL       = "1"
+    $env:VICTORY_HEAP_RECHECK             = "1"
+    $env:VICTORY_HEAP_WORKER              = "1"
+    $env:VICTORY_REAPER                   = "1"
+    $env:VICTORY_RETIRE_LEAN              = "1"
+    $env:VICTORY_HEAP_LOCKS               = "1"
+    $env:VICTORY_TABLE_STAGES             = "1"
+    $env:VICTORY_PARALLEL_REFRESH         = "1"
+    $env:VICTORY_WIDE_REFRESH             = "1"
+    $env:VICTORY_LIGHT_REFRESH            = "1"
+    $env:VICTORY_SETTLE_ROOM              = "1"
+    $env:VICTORY_RELAY                    = "2"
+    $env:VICTORY_LATE_WAIT                = "2"
+    $env:VICTORY_PIPELINE_WORKERS         = "2"
+    $env:VICTORY_HEAP_PASS_MARKED         = "1"
+    $env:VICTORY_LOOKUP_CACHE             = "1"
+    $env:VICTORY_LIST_REUSE               = "1"
+    $env:VICTORY_CARD_HASH_LEN            = "1"
+    $env:VICTORY_CARD_HASH_WIDE           = "1"
+    $env:VICTORY_CARD_SYNC_BATCH          = "1"
+    $env:VICTORY_JOIN_COPIES              = "1"
+    $env:VICTORY_FAST_CORES               = "1"
 } elseif ($DisplayMode) {
     $env:VICTORY_DISPLAY_MODE = $DisplayMode
 }
