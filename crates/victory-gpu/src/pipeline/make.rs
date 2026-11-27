@@ -657,7 +657,10 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
         tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        // When `VICTORY_PIPELINE_WORKERS=1` is explicitly requested (e.g. NVIDIA
+        // single-worker serialization to prevent concurrent CreatePipelineState
+        // 0x887A0007 driver resets), do NOT spawn extra hidden SCREEN_WORKERS!
+        let screens = if screens_first() && workers > 1 { SCREEN_WORKERS } else { 0 };
         guard_start();
         for i in 0..workers + screens {
             if spawn_worker(i >= workers) {
@@ -688,6 +691,17 @@ fn spawn_worker(screens_only: bool) -> bool {
             }
             loop {
                 let p = next(screens_only);
+                // Protect 16 GB RAM hosts: if Windows commit headroom is critically
+                // low (< 1.5 GiB), pause briefly before invoking the driver's shader
+                // compiler so sweeps/frames can release memory instead of 0x887A0007.
+                if crate::residency::critical_commit() {
+                    for _ in 0..20 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if !crate::residency::critical_commit() {
+                            break;
+                        }
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
