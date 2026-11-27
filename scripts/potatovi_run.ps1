@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v6.1 DEFINITIVE NVIDIA + PORT 2 (fxceless 1f5d17a + Port 1/2 + RTX 3050 6GB/16GB)
+# PotatoVI Launcher v6.2 DEFINITIVE NVIDIA (Port 2 + copied_waits + Shared-VRAM Guard + OCCLUSION + Low Draw Distance/LOD)
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -72,6 +72,7 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_PORT_DESCRIPTORS    = "1"
     $env:VICTORY_SYNC_BESIDE         = "1"
     $env:VICTORY_HEAP_SYNC_CUT       = "1"
+    $env:VICTORY_OCCLUSION           = "1"
     $env:VICTORY_MASKED_PATCH        = "1"
     $env:VICTORY_MESH_LAUNCH         = "1"
     $env:VICTORY_SHADER_FAST_BITS    = "24"
@@ -125,7 +126,9 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_RENDER_SCALE             = "0.5"
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
     $env:VICTORY_VSYNC                    = "0"
+    $env:VICTORY_LOW_DRAW_DISTANCE        = "1"
     $env:VICTORY_MAX_TEX_DIM              = "128"
+    $env:VICTORY_LOD_BIAS                 = "2.0"
     $env:VICTORY_LEVELS_ON_DEMAND         = "1"
     $env:VICTORY_LEVELS_MIN_KB            = "64"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
@@ -145,18 +148,21 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_RENDER_SCALE             = "0.5"
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
     $env:VICTORY_VSYNC                    = "0"
+    $env:VICTORY_LOW_DRAW_DISTANCE        = "1"
+    $env:VICTORY_MAX_TEX_DIM              = "256"
+    $env:VICTORY_LOD_BIAS                 = "1.0"
     $env:VICTORY_LEVELS_ON_DEMAND         = "1"
-    $env:VICTORY_LEVELS_MIN_KB            = "256"
+    $env:VICTORY_LEVELS_MIN_KB            = "128"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_CARD_BUFFERS_MB          = "640"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
-    $env:VICTORY_TEXTURE_BUDGET_MB        = "1500"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
-    $env:VICTORY_TEXTURE_STAGE_MB         = "96"
+    $env:VICTORY_TEXTURE_BUDGET_MB        = "1024"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT     = "85"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "64"
     $env:VICTORY_TEXTURE_STAGE_MS         = "150"
-    $env:VICTORY_STAGING_POOL_MB          = "64"
-    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
+    $env:VICTORY_STAGING_POOL_MB          = "48"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "48"
     if ($EffectiveProfile -eq "diag") {
         $env:VICTORY_CARD_ACCOUNTING = "1"
     }
@@ -200,7 +206,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v6.1 DEFINITIVE NVIDIA + PORT 2 (fxceless 1f5d17a + Port 1/2 + SYNC_BESIDE + LRU_EVICT=0 + 640MB CardBuf) - Start: $nowStr")
+$banner.Add(" PotatoVI v6.2 DEFINITIVE NVIDIA (Port 2 + copied_waits + Shared-VRAM Guard + OCCLUSION=1 + Low Draw Distance/LOD) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

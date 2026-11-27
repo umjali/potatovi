@@ -107,11 +107,18 @@ const MAX_READY: usize = 4;
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 static READY_LEN: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether system commit charge is critically low for background texture
-/// staging right now. (Do NOT gate on Windows "free physical RAM": Windows 11
-/// normally keeps free RAM < 256 MiB via standby cache, which starved the
-/// texture queue of 38k textures including Lucia's eyes & body lighting.)
+/// Whether system commit charge or WDDM Shared GPU memory is critically tight
+/// for background texture staging right now. (Do NOT gate on Windows "free
+/// physical RAM": Windows 11 normally keeps free RAM < 256 MiB via standby
+/// cache, which starved the texture queue including Lucia's eyes & lighting.)
 fn memory_tight_for_worker() -> bool {
+    if let Some([_, _, shared_budget, shared_used]) =
+        crate::host::host().and_then(|h| h.video_memory())
+        && shared_budget > 0
+        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 78
+    {
+        return true;
+    }
     let Some((_, commit)) = crate::host::available_memory() else {
         return false;
     };

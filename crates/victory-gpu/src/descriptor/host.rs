@@ -95,6 +95,10 @@ pub(crate) struct HostHeap {
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
     copied: Mutex<Vec<u64>>,
+    /// New `CONSTANT | PLACED` records copied into the heap that wait
+    /// [`COPIED_GRACE`] frames for a draw table to claim them before being
+    /// mirrored for bindless indexing (`copied_waits`).
+    waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -1191,6 +1195,7 @@ impl HostHeap {
             made_now: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             slot_kind: (0..count).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
+            waiting: Mutex::default(),
             kept: (0..KEPT_PIECES)
                 .map(|_| Mutex::new(vec![None; (count + extra).div_ceil(KEPT_PIECES) as usize]))
                 .collect(),
@@ -2438,8 +2443,90 @@ impl HostHeap {
         self.mirror_copied_page_port(slots, (start, step), from, page, false, false, &[])
     }
 
+    /// Whether new `CONSTANT | PLACED` records copied into the heap wait
+    /// [`COPIED_GRACE`] frames for a draw table before being mirrored
+    /// (`VICTORY_HEAP_SYNC=all` disables deferral). Cuts 60k–210k temporary
+    /// per-draw table records/frame from `sync_heaps` and `heap_buffers_marked`.
+    pub(crate) fn copied_waits(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "all"))
+    }
+
+    pub(crate) fn tabled_lately_now(&self, index: u32, frame: u64) -> bool {
+        self.tabled_lately(index, frame)
+    }
+
+    /// Defers `slots` written in `frame` for `COPIED_GRACE` frames so draw
+    /// tables that read them can claim them directly without redundant mirroring.
+    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
+        if !slots.is_empty() {
+            self.waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((frame, slots));
+        }
+    }
+
+    /// Returns deferred slots whose `COPIED_GRACE` (4-frame) window has elapsed.
+    pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+        const COPIED_GRACE: u64 = 4;
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while waiting
+            .front()
+            .is_some_and(|(written, _)| written + COPIED_GRACE <= frame)
+        {
+            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+        }
+        drop(waiting);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Mirrors a batch of `(slot, handle)` pairs, parallelised across P-cores
+    /// when `VICTORY_HEAP_LOCKS=1`.
+    pub(crate) fn mirror_batch(&self, due: &[(u32, u64)]) {
+        let making = std::time::Instant::now();
+        if due.len() >= 128 && heap_locks() {
+            let workers =
+                std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+            let chunk_size = due.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for chunk in due.chunks(chunk_size) {
+                    s.spawn(move || {
+                        for &(index, handle) in chunk {
+                            #[cfg(feature = "diagnostics")]
+                            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                            #[cfg(feature = "diagnostics")]
+                            let one = std::time::Instant::now();
+                            self.mirror(index, handle, false);
+                            #[cfg(feature = "diagnostics")]
+                            mirror_counted(one.elapsed().as_micros() as u64);
+                        }
+                    });
+                }
+            });
+        } else {
+            for &(index, handle) in due {
+                #[cfg(feature = "diagnostics")]
+                MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                #[cfg(feature = "diagnostics")]
+                let one = std::time::Instant::now();
+                self.mirror(index, handle, false);
+                #[cfg(feature = "diagnostics")]
+                mirror_counted(one.elapsed().as_micros() as u64);
+            }
+        }
+        super::SYNC_PARTS[3].fetch_add(
+            making.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Renderer port #2 aware [`mirror_copied_page`]: skips non-view writes
-    /// into empty slots (frame allocator constants/list nodes), reports missed
+    /// into empty slots (frame allocator constants/list nodes), defers
+    /// `CONSTANT | PLACED` records via `copied_waits()`, reports missed
     /// records on fallback check pages, and parallelises large mirror batches
     /// across P-cores when `VICTORY_HEAP_LOCKS=1`.
     #[allow(clippy::too_many_arguments)]
@@ -2455,8 +2542,10 @@ impl HostHeap {
     ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
         let locks = heap_locks();
+        let waits = !tables && self.copied_waits();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
+        let mut wait: Vec<u32> = Vec::new();
         let walking = std::time::Instant::now();
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -2502,6 +2591,19 @@ impl HostHeap {
                     continue;
                 }
                 *last = print;
+                // Defer `CONSTANT | PLACED` records (per-draw tables copied as
+                // bytes) for `COPIED_GRACE` frames so draws claim them directly
+                // instead of mirroring & scanning 70k+ temporary slots/frame.
+                if is_view && waits {
+                    let word2 = record
+                        .get(8..12)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(0, u32::from_le_bytes);
+                    if matches!(word2 >> super::KIND_SHIFT, super::CONSTANT | super::PLACED) {
+                        wait.push(idx);
+                        continue;
+                    }
+                }
                 // Frame-allocator non-view data written to an empty slot has
                 // nothing to make or unmake on the host heap.
                 if !samplers
@@ -2517,38 +2619,17 @@ impl HostHeap {
                 due.push((idx, handle));
             }
         }
-        let making = std::time::Instant::now();
-        if due.len() >= 128 && locks {
-            let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
-            let chunk_size = due.len().div_ceil(workers);
-            std::thread::scope(|s| {
-                for chunk in due.chunks(chunk_size) {
-                    s.spawn(move || {
-                        for &(index, handle) in chunk {
-                            #[cfg(feature = "diagnostics")]
-                            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
-                            #[cfg(feature = "diagnostics")]
-                            let one = std::time::Instant::now();
-                            self.mirror(index, handle, false);
-                            #[cfg(feature = "diagnostics")]
-                            mirror_counted(one.elapsed().as_micros() as u64);
-                        }
-                    });
-                }
-            });
-        } else {
-            for &(index, handle) in &due {
-                #[cfg(feature = "diagnostics")]
-                MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
-                #[cfg(feature = "diagnostics")]
-                let one = std::time::Instant::now();
-                self.mirror(index, handle, false);
-                #[cfg(feature = "diagnostics")]
-                mirror_counted(one.elapsed().as_micros() as u64);
-            }
+        let after_walk = std::time::Instant::now();
+        if !wait.is_empty() {
+            self.copied_wait(frame, wait);
         }
-        super::SYNC_PARTS[2].fetch_add((making - walking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        super::SYNC_PARTS[3].fetch_add(making.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        super::SYNC_PARTS[2].fetch_add(
+            (after_walk - walking).as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if !due.is_empty() {
+            self.mirror_batch(&due);
+        }
         (looked, due.len() as u64)
     }
 

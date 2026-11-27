@@ -3558,6 +3558,25 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // Opt-in low draw-distance mode (`VICTORY_LOW_DRAW_DISTANCE=1`): skips
+        // distant horizon SLOD, distant tree-imposter, and grass scatter culling
+        // dispatches while keeping all near/mid world geometry, props, trees,
+        // meshlet args, and Hi-Z depth-pyramid occlusion culling intact.
+        {
+            static LOW_DD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LOW_DD.get_or_init(|| {
+                std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
+            }) && p.stages.iter().any(|s| {
+                matches!(
+                    s.shader.hash.as_str(),
+                    "1c4b3c0547e3e6fa" // slod (distant horizon super-LOD)
+                        | "89d08e561897d4e5" // tree_imposter (distant tree billboards)
+                        | "9209777e8face9dd" // grass (foliage scatter)
+                )
+            }) {
+                return;
+            }
+        }
         // Counts of threads: the groups that hold them, and the counts the
         // program needs where the last group is cut (fork pull request #646:
         // taken as groups, the structure builder's box stages ran up to 64

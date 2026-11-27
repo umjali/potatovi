@@ -26,6 +26,19 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// Optional positive mip LOD bias (`VICTORY_LOD_BIAS=<float>`, 0.0 default)
+/// applied only to mipmapped samplers to reduce texture LOD weight on 6 GB GPUs.
+pub(crate) fn lod_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("VICTORY_LOD_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 8.0))
+    })
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
@@ -47,12 +60,13 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
+        let extra_bias = if self.mip != 0 && !compares { lod_bias() } else { 0.0 };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
-            MipLODBias: self.bias,
+            MipLODBias: (self.bias + extra_bias).clamp(-16.0, 15.99),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {

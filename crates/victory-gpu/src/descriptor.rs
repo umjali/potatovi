@@ -204,6 +204,23 @@ pub(crate) fn sync_heaps() {
         };
         let step = u64::from(step);
         let samplers = heap.samplers();
+        // Records of a few frames ago that no draw read through a table since:
+        // a shader may pick them by index (copied_waits deferral).
+        let before = host.copied_before(frame);
+        if !before.is_empty() {
+            let mut due_before: Vec<(u32, u64)> = Vec::new();
+            for index in before {
+                if host.tabled_lately_now(index, frame) {
+                    host::COPIED_TABLED.fetch_add(1, Relaxed);
+                } else {
+                    due_before.push((index, start + u64::from(index) * step));
+                }
+            }
+            if !due_before.is_empty() {
+                mirrored += due_before.len() as u64;
+                host.mirror_batch(&due_before);
+            }
+        }
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
@@ -818,11 +835,11 @@ pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// what the other 62 bits are: 0, entry `i` of the table at that
 /// generation; [`CONSTANT`], a constant buffer view, whole; [`PLACED`], a
 /// view of placed memory: its address and the number of its shape.
-const KIND_SHIFT: u32 = 30;
+pub(crate) const KIND_SHIFT: u32 = 30;
 /// Table generations stay below the kind bits (and above 0).
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
-const CONSTANT: u32 = 1;
-const PLACED: u32 = 2;
+pub(crate) const CONSTANT: u32 = 1;
+pub(crate) const PLACED: u32 = 2;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;

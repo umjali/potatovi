@@ -146,15 +146,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     available_memory().map(|(phys, _)| phys)
 }
 
-/// True when GPU VRAM (>= 85% of budget), physical RAM (< 512 MiB), or
-/// remaining Windows commit limit (< 3.5 GiB) is under pressure.
+/// True when GPU VRAM (>= 85% of budget), WDDM Shared GPU memory (>= 78% of
+/// budget), physical RAM (< 512 MiB), or remaining Windows commit limit
+/// (< 3.5 GiB) is under pressure.
 pub(crate) fn memory_tight() -> bool {
     const MIB: u64 = 1024 * 1024;
-    if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
-        && budget > 0
-        && u128::from(used) * 100 >= u128::from(budget) * 85
-    {
-        return true;
+    if let Some([budget, used, shared_budget, shared_used]) = host().and_then(|h| h.video_memory()) {
+        if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85 {
+            return true;
+        }
+        if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 78 {
+            return true;
+        }
     }
     if let Some((phys, commit)) = available_memory()
         && (phys < 512 * MIB || commit < 3584 * MIB)

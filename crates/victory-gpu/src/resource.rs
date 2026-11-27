@@ -1514,9 +1514,23 @@ pub(crate) fn room() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const MIB: u64 = 1024 * 1024;
     let mem = crate::host::available_memory();
+    let video = crate::host::host().and_then(|h| h.video_memory());
     if BAKE_PRIORITY.load(Relaxed) > 0 {
-        // Guarantee character skin/decoration bake unless Windows itself is at hard OOM.
-        return mem.is_none_or(|(phys, commit)| phys >= 256 * MIB && commit >= 1536 * MIB);
+        // Guarantee character skin/decoration bake unless Windows commit or
+        // WDDM Shared GPU memory is critically exhausted (>= 92%).
+        let shared_ok = video.is_none_or(|[_, _, sb, su]| {
+            sb == 0 || u128::from(su) * 100 < u128::from(sb) * 92
+        });
+        return shared_ok
+            && mem.is_none_or(|(phys, commit)| phys >= 256 * MIB && commit >= 1536 * MIB);
+    }
+    // Protect WDDM Shared GPU memory (7,385 MB cap on 16 GB PCs) so staging
+    // upload buffers never hit 100% and trigger 0x887A0007 device removal.
+    if let Some([_, _, shared_budget, shared_used]) = video
+        && shared_budget > 0
+        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 78
+    {
+        return false;
     }
     // Protect Windows commit limit (and extreme physical RAM exhaustion) so WDDM never
     // collapses with 0x887A0007. Note: on 16 GB RAM PCs, Windows naturally keeps free
@@ -1536,7 +1550,6 @@ pub(crate) fn room() -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    let video = crate::host::host().and_then(|h| h.video_memory());
     if let Some([budget, used, ..]) = video
         && budget > 0
     {
@@ -1600,6 +1613,12 @@ pub(crate) fn vram_room() -> bool {
         return false;
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
+    if let Some([_, _, shared_budget, shared_used]) = video
+        && shared_budget > 0
+        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 78
+    {
+        return false;
+    }
     if let Some([budget, used, ..]) = video
         && budget > 0
     {
