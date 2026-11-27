@@ -2107,7 +2107,12 @@ impl HostHeap {
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
         }
-        let was = if stride.is_some() {
+        // Per-draw descriptor tables (`tabled_lately`) are mirrored directly by
+        // their draws on demand: skip inserting them into the global bindless
+        // `self.buffers` / `self.changed` sets (avoids 100k+ temporary ring
+        // buffer slots thrashing `heap_buffers_marked` every frame).
+        let skip_tabled_buf = !seen && stride.is_some() && self.tabled_lately(index, crate::frame::current());
+        let was = if stride.is_some() && !skip_tabled_buf {
             if (kind & KIND_BUFFER) == 0 {
                 let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
                 buffers.insert(index);
@@ -2116,7 +2121,7 @@ impl HostHeap {
                 }
             }
             true
-        } else if (kind & KIND_BUFFER) != 0 {
+        } else if stride.is_none() && (kind & KIND_BUFFER) != 0 {
             let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
             let removed = buffers.remove(&index);
             if let Some(a) = kind_atom {
@@ -2467,9 +2472,9 @@ impl HostHeap {
         }
     }
 
-    /// Returns deferred slots whose `COPIED_GRACE` (4-frame) window has elapsed.
+    /// Returns deferred slots whose `COPIED_GRACE` (8-frame) window has elapsed.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
-        const COPIED_GRACE: u64 = 4;
+        const COPIED_GRACE: u64 = 8;
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting
@@ -2584,9 +2589,10 @@ impl HostHeap {
                 if check && !crate::port_descriptors::was_taken_in_check(taken_in_check, idx) {
                     crate::port_descriptors::missed(idx, handle, is_view, tabled);
                 }
-                // A table's slot lately: left to its draws, and looked at
-                // again next time.
+                // A table's slot lately: remember its fingerprint so fallback
+                // pages do not re-count it as missed, and leave it to its draws.
                 if !tables && tabled {
+                    *last = print;
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
@@ -2776,6 +2782,7 @@ impl HostHeap {
                     self.made_now[index as usize].store(made[at], std::sync::atomic::Ordering::Release);
                     Some(view)
                 } else {
+                    let was_made = made[at] != 0;
                     made[at] = if later { 0 } else { key };
                     #[cfg(feature = "diagnostics")]
                     mirror_how(if later { MIRROR_LATER } else { MIRROR_MADE });
@@ -2786,12 +2793,17 @@ impl HostHeap {
                     } else {
                         make(&view, self.cpu(index))
                     };
-                    if kept.is_none() && !self.sampler {
+                    // If the slot is deferred (`later`) and was ALREADY null
+                    // (`!was_made`), skip redundant D3D12 `Create*View(NULL)`
+                    // and `keep(None)` calls (~8,000+ wasted calls/frame).
+                    if kept.is_none() && !self.sampler && (was_made || !later) {
                         null_for(&view, self.cpu(index));
                     }
                     #[cfg(feature = "diagnostics")]
                     let keeping = std::time::Instant::now();
-                    self.keep(index, kept.flatten());
+                    if was_made || kept.as_ref().is_some_and(|k| k.is_some()) {
+                        self.keep(index, kept.flatten());
+                    }
                     #[cfg(feature = "diagnostics")]
                     if mirror_timing() {
                         use std::sync::atomic::Ordering::Relaxed;
@@ -3891,6 +3903,84 @@ fn constant_view_size(size: u32) -> u32 {
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
+/// Rotating 32 MiB sub-allocated upload slab ring for unaligned constant buffer
+/// views (`gpu % 256 != 0`). Replaces per-CBV `CreateCommittedResource` (64 KiB
+/// WDDM Shared GPU Memory + ~70 us OS syscall per view) with 256-byte
+/// bump-pointer sub-allocation (~50 ns, zero kernel calls, 250x less RAM).
+struct CbvSlab {
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    cap: u64,
+    cursor: u64,
+}
+
+// SAFETY: D3D12 upload buffer mappings stay valid for the buffer's lifetime and
+// are exclusively bumped under `CBV_RING`'s mutex.
+unsafe impl Send for CbvSlab {}
+
+struct CbvRing {
+    slabs: Vec<CbvSlab>,
+    current: usize,
+}
+
+static CBV_RING: Mutex<Option<CbvRing>> = Mutex::new(None);
+
+fn alloc_aligned_cbv(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    const SLAB_BYTES: u64 = 8 << 20; // 8 MiB per slab
+    const SLAB_COUNT: usize = 4; // 32 MiB total ring across 4 slabs
+    let bytes = bytes.next_multiple_of(256).max(256);
+    if bytes > (1 << 20) {
+        let (buffer, data) = host.upload_buffer(bytes)?;
+        // SAFETY: live upload buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        return Some((buffer, data, gpu));
+    }
+    let mut guard = CBV_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = guard.get_or_insert_with(|| CbvRing {
+        slabs: Vec::with_capacity(SLAB_COUNT),
+        current: 0,
+    });
+    if ring.slabs.is_empty() {
+        let (buffer, data) = host.upload_buffer(SLAB_BYTES)?;
+        crate::host::name(&buffer, || "unaligned CBV ring slab 0".to_owned());
+        // SAFETY: live upload buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        ring.slabs.push(CbvSlab {
+            buffer,
+            data: data as usize,
+            gpu,
+            cap: SLAB_BYTES,
+            cursor: 0,
+        });
+    }
+    if ring.slabs[ring.current].cursor + bytes > ring.slabs[ring.current].cap {
+        let next = (ring.current + 1) % SLAB_COUNT;
+        if next >= ring.slabs.len() {
+            let (buffer, data) = host.upload_buffer(SLAB_BYTES)?;
+            crate::host::name(&buffer, || format!("unaligned CBV ring slab {next}"));
+            // SAFETY: live upload buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            ring.slabs.push(CbvSlab {
+                buffer,
+                data: data as usize,
+                gpu,
+                cap: SLAB_BYTES,
+                cursor: 0,
+            });
+        } else {
+            ring.slabs[next].cursor = 0;
+        }
+        ring.current = next;
+    }
+    let slab = &mut ring.slabs[ring.current];
+    let off = slab.cursor;
+    slab.cursor += bytes;
+    let ptr = (slab.data + off as usize) as *mut u8;
+    let gpu = slab.gpu + off;
+    Some((slab.buffer.clone(), ptr, gpu))
+}
+
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -3901,12 +3991,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host: copied to an aligned upload buffer"
+                    "constant buffer not 256-byte aligned on the host: sub-allocated from 32 MiB CBV upload ring"
                 );
                 let bytes = u64::from(size.next_multiple_of(256).max(256));
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; `read_into` guards
-                // against unmapped title addresses.
+                let (buffer, data, location) = alloc_aligned_cbv(host, bytes)?;
+                // SAFETY: the sub-allocated 256-byte-aligned slice inside the
+                // persistent upload slab; `read_into` guards unmapped addresses.
                 let slice = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
                     std::slice::from_raw_parts_mut(data, size as usize)
@@ -3914,13 +4004,11 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if !crate::host::read_into(address as usize as *const u8, slice) {
                     return None;
                 }
-                // SAFETY: a live upload buffer.
-                let location = unsafe { buffer.GetGPUVirtualAddress() };
                 let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                     BufferLocation: location,
                     SizeInBytes: bytes as u32,
                 };
-                // SAFETY: a slot of our heap; the range lies in the upload buffer.
+                // SAFETY: a slot of our heap; the range lies in the upload slab.
                 unsafe { device.CreateConstantBufferView(Some(&desc), at) };
                 return Some(Some(buffer));
             }
