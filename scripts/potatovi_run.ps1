@@ -59,10 +59,11 @@ function Set-SeriesXCoreFlags {
     if (Test-Path $DenyFile) {
         $env:VICTORY_DENY_PIPELINES_FILE = $DenyFile
     }
-    $env:VICTORY_PIPELINE_WORKERS    = "1"
+    $env:VICTORY_PIPELINE_WORKERS    = "4"
     $env:VICTORY_LIBRARY_LOCK        = "1"
     $env:VICTORY_LIBRARY_TRIM        = "0"
-    $env:VICTORY_PIPELINE_WAIT_MS    = "25"
+    $env:VICTORY_PIPELINE_WAIT_MS    = "250"
+    $env:VICTORY_TEXTURE_NO_WAIT     = "1"
     $env:VICTORY_D3D12_BACKGROUND    = "0"
     $env:VICTORY_LATE_WAIT           = "2"
     $env:VICTORY_SCRATCH_SPARE_MB    = "128"
@@ -195,7 +196,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v6.0 DEFINITIVE NVIDIA (fxceless 1f5d17a + DENY 1000 RT-CRASH + MASKED_PATCH + PORT1) - Start: $nowStr")
+$banner.Add(" PotatoVI v6.0.1 DEFINITIVE NVIDIA (fxceless 1f5d17a + DENY 1000 RT-CRASH + TEXTURE_NO_WAIT + 4P-WORKERS) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
