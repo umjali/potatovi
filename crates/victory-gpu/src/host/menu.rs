@@ -55,10 +55,12 @@ const ITEMS: &[Item] = &[
     // Launcher / startup settings (saved to potatovi-settings.txt; apply on restart)
     Item { var: "VICTORY_MENU_PRESET", label: "POTATOVI PRESET", values: &[("low", "LOW (6GB)"), ("mid", "MID (540P)"), ("high", "HIGH (SERIES X)")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE PROFILE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
-    Item { var: "VICTORY_RENDER_SCALE", label: "RENDER SCALE", values: &[("", "AUTO"), ("0.2334", "0.23 (252P)"), ("0.3334", "0.33 (360P)"), ("0.5", "0.50 (540P)"), ("0.6667", "0.67 (720P)")], live: false },
+    Item { var: "VICTORY_RENDER_SCALE", label: "RENDER SCALE", values: &[("0.5", "0.50 (540P)"), ("0.3334", "0.33 (360P)"), ("0.2334", "0.23 (252P)"), ("0.6667", "0.67 (720P)"), ("", "AUTO")], live: false },
     Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEXTURE DIM", values: &[("512", "512PX"), ("256", "256PX"), ("1024", "1024PX"), ("", "FULL (NATIVE)")], live: false },
     Item { var: "VICTORY_LOD_BIAS", label: "MIP LOD BIAS", values: &[("", "0 (DEFAULT)"), ("1.0", "1.0"), ("2.0", "2.0"), ("3.0", "3.0")], live: false },
-    Item { var: "VICTORY_DYNAMIC_SLOTS", label: "NVIDIA DYN SLOTS", values: &[("524288", "524K (NVIDIA)"), ("393216", "393K"), ("262144", "262K (STOCK)")], live: false },
+    Item { var: "VICTORY_DYNAMIC_SLOTS", label: "NVIDIA DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
+    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR WINDOWS MB", values: &[("1024", "1024 MB"), ("512", "512 MB"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_WINDOW_KB", label: "WINDOW GRID KB", values: &[("256", "256 KB"), ("512", "512 KB"), ("1024", "1024 KB"), ("4096", "4096 KB")], live: false },
     Item { var: "VICTORY_LOW_DRAW_DISTANCE", label: "LOW DRAW DISTANCE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MB", label: "CARD BUFFERS MB", values: &[("640", "640 MB"), ("512", "512 MB"), ("768", "768 MB"), ("1024", "1024 MB")], live: false },
     Item { var: "VICTORY_RT_MISS", label: "RT MISS (NO RT)", values: ON_OFF, live: false },
@@ -336,7 +338,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.2 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V8.3 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];
@@ -586,8 +588,12 @@ impl Menu {
             Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
             None => size(scale),
         };
-        let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        let (x, y) = if line.is_some() {
+            (24u32.min(width.saturating_sub(1)), 12u32.min(height.saturating_sub(1)))
+        } else {
+            ((width.saturating_sub(w.min(width))) / 2, (height.saturating_sub(h.min(height))) / 2)
+        };
+        let (w, h) = (w.min(width.saturating_sub(x)), h.min(height.saturating_sub(y)));
         let list = &list.list;
         // SAFETY: an open copy list and live resources; `part` lies inside both.
         unsafe {

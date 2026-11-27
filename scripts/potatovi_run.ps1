@@ -107,8 +107,13 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
     $env:VICTORY_PIPELINE_WAIT_MS         = "500"
-    $env:VICTORY_DYNAMIC_SLOTS            = "524288"
+    $env:VICTORY_DYNAMIC_SLOTS            = "262144"
     $env:VICTORY_TEXBACK_ASYNC            = "1"
+    $env:VICTORY_KEEP_FREED               = "0"
+    $env:VICTORY_WINDOW_KB                = "256"
+    $env:VICTORY_WINDOW_TAILS             = "1"
+    $env:VICTORY_WINDOWS_BAR_MB           = "1024"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "128"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
     $env:VICTORY_CARD_COMPARE_JOIN        = "1"
@@ -143,15 +148,16 @@ function Set-NvidiaCoreFlags {
 if ($EffectiveProfile -eq "low") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
+    $env:VICTORY_RENDER_SCALE         = "0.5"
     $env:VICTORY_MAX_TEX_DIM          = "512"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "88"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "85"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
     $env:VICTORY_RENDER_SCALE         = "0.5"
     $env:VICTORY_CARD_BUFFERS_MIN_KB  = "128"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "90"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "88"
 } elseif ($EffectiveProfile -eq "high") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
@@ -183,7 +189,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.2 (NVIDIA D3D12 FIXES 538/646/DYN524K/TEXBACK + F1 MENU + Offline) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.3 (SHARED-MEM FIX: WINDOW_KB=256/TAILS/BAR1G/KEEP_FREED=0 + DRED-SYNC + F1 MENU) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

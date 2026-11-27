@@ -594,10 +594,15 @@ pub(crate) fn removal_context() -> String {
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// host device removed. Serialized with a mutex so a second thread calling
+/// [`fail`] waits until the full DRED report has been flushed before exiting.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static DONE: Mutex<bool> = Mutex::new(false);
+    if !(trail_on() || dred_any()) {
+        return;
+    }
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
@@ -605,6 +610,7 @@ pub(crate) fn log_removal_context() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
     }
+    *done = true;
 }
 
 /// Time spent in submissions since the last frame-rate line, in

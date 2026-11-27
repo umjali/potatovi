@@ -409,15 +409,17 @@ impl Panel {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
+            let ox = 24u32.min(width.saturating_sub(1));
+            let oy = 12u32.min(height.saturating_sub(1));
             let part = D3D12_BOX {
                 left: 0,
                 top: 0,
                 front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
+                right: w.min(width.saturating_sub(ox)),
+                bottom: h.min(height.saturating_sub(oy)),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            list.CopyTextureRegion(&to, ox, oy, 0, &from, Some(&part));
         }
         self.cost += began.elapsed();
     }
