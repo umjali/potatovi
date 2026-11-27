@@ -158,6 +158,8 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // Renderer port #2: its record is looked at again with the title's own.
+    crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -187,6 +189,7 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
+    let frame = crate::frame::current();
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,6 +203,7 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
+        let samplers = heap.samplers();
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
@@ -210,54 +214,97 @@ pub(crate) fn sync_heaps() {
         } else {
             end as usize
         };
-        let asking = std::time::Instant::now();
-        let ranges = written.take(start as usize, looked_end);
-        SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
-        for (range_from, range_end) in ranges {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                let from = page.max(range_from);
-                let to = (page + crate::watch::PAGE).min(range_end);
-                // The page's records are read through the kernel, into a
-                // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
-                page_bytes.resize(to - from, 0);
-                let reading = std::time::Instant::now();
-                let read = crate::host::read_into(from as *const u8, &mut page_bytes);
-                SYNC_PARTS[1].fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
-                if read {
-                    pages += 1;
-                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                    // The page's records in one go, under one lock
-                    // (`HostHeap::mirror_copied_page`); one by one below
-                    // with `VICTORY_HEAP_SYNC_PAGE=0`.
-                    let slots = if page_at_once() {
-                        let (seen, made) = host.mirror_copied_page(slots, (start, step), from, &page_bytes);
-                        looked += seen;
-                        mirrored += made;
-                        0..0
-                    } else {
-                        slots
+        let port = crate::port_descriptors::adopted(start);
+        let (parts, taken_in_check): (Vec<(usize, usize, bool)>, Vec<(u32, u32)>) = if port {
+            // Renderer port #2: only the runs of slots marked by the title's
+            // 6 patched descriptor-copy stores (plus our calls), plus a small
+            // periodic fallback budget of write-watched pages.
+            let runs = crate::port_descriptors::take(start).unwrap_or_default();
+            if crate::port_descriptors::ask_due(frame) {
+                let asking = std::time::Instant::now();
+                let taken = written.take(start as usize, looked_end);
+                SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+                crate::port_descriptors::asked(&taken);
+            }
+            let check_pages = crate::port_descriptors::to_check(frame);
+            crate::port_descriptors::plan_parts(
+                start,
+                looked_end as u64,
+                step,
+                mirrored_count,
+                &runs,
+                &check_pages,
+                crate::watch::PAGE,
+            )
+        } else {
+            let asking = std::time::Instant::now();
+            let ranges = written.take(start as usize, looked_end);
+            SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+            let mut out = Vec::new();
+            for (range_from, range_end) in ranges {
+                let mut page = range_from & !(crate::watch::PAGE - 1);
+                while page < range_end {
+                    out.push((
+                        page.max(range_from),
+                        (page + crate::watch::PAGE).min(range_end),
+                        false,
+                    ));
+                    page += crate::watch::PAGE;
+                }
+            }
+            (out, Vec::new())
+        };
+        for (from, to, check) in parts {
+            let checking = check.then(std::time::Instant::now);
+            // The range's records are read through the kernel, into a
+            // copy: a page the title unmaps meanwhile fails the read
+            // where in-place reads would fault.
+            page_bytes.resize(to - from, 0);
+            let reading = std::time::Instant::now();
+            let read = crate::host::read_into(from as *const u8, &mut page_bytes);
+            SYNC_PARTS[1].fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
+            if read {
+                pages += 1;
+                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                // The range's records in one go, under one lock
+                // (`HostHeap::mirror_copied_page_port`); one by one below
+                // with `VICTORY_HEAP_SYNC_PAGE=0`.
+                let slots = if page_at_once() {
+                    let (seen, made) = host.mirror_copied_page_port(
+                        slots,
+                        (start, step),
+                        from,
+                        &page_bytes,
+                        samplers,
+                        check,
+                        &taken_in_check,
+                    );
+                    looked += seen;
+                    mirrored += made;
+                    0..0
+                } else {
+                    slots
+                };
+                for index in slots {
+                    let handle = start + index * step;
+                    // A record that straddles the range's ends is left
+                    // to the range that holds its first byte.
+                    let Some(at) = (handle as usize).checked_sub(from) else {
+                        continue;
                     };
-                    for index in slots {
-                        let handle = start + index * step;
-                        // A record that straddles the range's ends is left
-                        // to the range that holds its first byte.
-                        let Some(at) = (handle as usize).checked_sub(from) else {
-                            continue;
-                        };
-                        let Some(record) = page_bytes.get(at..at + step as usize) else {
-                            continue;
-                        };
-                        looked += 1;
-                        // Only a record that is not the one last seen there
-                        // (`HostHeap::mirror_copied`).
-                        if host.mirror_copied(index as u32, handle, record) {
-                            mirrored += 1;
-                        }
+                    let Some(record) = page_bytes.get(at..at + step as usize) else {
+                        continue;
+                    };
+                    looked += 1;
+                    // Only a record that is not the one last seen there
+                    // (`HostHeap::mirror_copied`).
+                    if host.mirror_copied(index as u32, handle, record) {
+                        mirrored += 1;
                     }
                 }
-                page += crate::watch::PAGE;
+            }
+            if let Some(began) = checking {
+                crate::port_descriptors::CHECKED[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
             }
         }
     }
@@ -445,6 +492,7 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::port_descriptors::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
         return;
@@ -555,6 +603,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        crate::port_descriptors::let_go(self.start);
         drop(heaps);
         // Its run of title-memory views goes with it: a heap made later at
         // the same address must not find this one's run (fork pull request
@@ -762,7 +811,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1441,6 +1490,11 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    // Renderer port #2: the title's own stores tell this heap's slots.
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::port_descriptors::adopt(start, desc.count);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+#[cfg(windows)]
+pub mod descriptor_sites;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;

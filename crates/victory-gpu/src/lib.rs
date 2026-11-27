@@ -60,6 +60,8 @@ mod inplace;
 mod launch;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod list;
 pub mod object;
 pub mod pipeline;

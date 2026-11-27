@@ -2435,7 +2435,26 @@ impl HostHeap {
         from: usize,
         page: &[u8],
     ) -> (u64, u64) {
+        self.mirror_copied_page_port(slots, (start, step), from, page, false, false, &[])
+    }
+
+    /// Renderer port #2 aware [`mirror_copied_page`]: skips non-view writes
+    /// into empty slots (frame allocator constants/list nodes), reports missed
+    /// records on fallback check pages, and parallelises large mirror batches
+    /// across P-cores when `VICTORY_HEAP_LOCKS=1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mirror_copied_page_port(
+        &self,
+        slots: std::ops::Range<u64>,
+        (start, step): (u64, u64),
+        from: usize,
+        page: &[u8],
+        samplers: bool,
+        check: bool,
+        taken_in_check: &[(u32, u32)],
+    ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
+        let locks = heap_locks();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         let walking = std::time::Instant::now();
@@ -2466,25 +2485,67 @@ impl HostHeap {
                 if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
                     continue;
                 }
+                let idx = index as u32;
+                let tag = record
+                    .get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, u32::from_le_bytes);
+                let is_view = !samplers && tag == VIEW_TAG;
+                let tabled = self.tabled_lately(idx, frame);
+                if check && !crate::port_descriptors::was_taken_in_check(taken_in_check, idx) {
+                    crate::port_descriptors::missed(idx, handle, is_view, tabled);
+                }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.
-                if !tables && self.tabled_lately(index as u32, frame) {
+                if !tables && tabled {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 *last = print;
-                due.push((index as u32, handle));
+                // Frame-allocator non-view data written to an empty slot has
+                // nothing to make or unmake on the host heap.
+                if !samplers
+                    && !is_view
+                    && locks
+                    && self
+                        .made_now
+                        .get(index as usize)
+                        .is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) == 0)
+                {
+                    continue;
+                }
+                due.push((idx, handle));
             }
         }
         let making = std::time::Instant::now();
-        for &(index, handle) in &due {
-            #[cfg(feature = "diagnostics")]
-            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
-            #[cfg(feature = "diagnostics")]
-            let one = std::time::Instant::now();
-            self.mirror(index, handle, false);
-            #[cfg(feature = "diagnostics")]
-            mirror_counted(one.elapsed().as_micros() as u64);
+        if due.len() >= 128 && locks {
+            let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+            let chunk_size = due.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for chunk in due.chunks(chunk_size) {
+                    s.spawn(move || {
+                        for &(index, handle) in chunk {
+                            #[cfg(feature = "diagnostics")]
+                            MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                            #[cfg(feature = "diagnostics")]
+                            let one = std::time::Instant::now();
+                            self.mirror(index, handle, false);
+                            #[cfg(feature = "diagnostics")]
+                            mirror_counted(one.elapsed().as_micros() as u64);
+                        }
+                    });
+                }
+            });
+        } else {
+            for &(index, handle) in &due {
+                #[cfg(feature = "diagnostics")]
+                MIRROR_HOW.with(|how| how.set(MIRROR_UNSET));
+                #[cfg(feature = "diagnostics")]
+                let one = std::time::Instant::now();
+                self.mirror(index, handle, false);
+                #[cfg(feature = "diagnostics")]
+                mirror_counted(one.elapsed().as_micros() as u64);
+            }
         }
         super::SYNC_PARTS[2].fetch_add((making - walking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         super::SYNC_PARTS[3].fetch_add(making.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
