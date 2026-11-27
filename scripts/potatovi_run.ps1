@@ -57,19 +57,22 @@ $env:VICTORY_FPS_COUNTER = "1"
 function Set-SeriesXCoreFlags {
     $env:VICTORY_PORT_CONSTANTS    = "1"
     $env:VICTORY_PORT_DESCRIPTORS  = "1"
-    $env:VICTORY_PORT_CBV          = "1"
+    $env:VICTORY_PORT_CBV          = "0"
     $env:VICTORY_PORT_GUARD        = "1"
     $env:VICTORY_PORT_JOURNAL      = "1"
     $env:VICTORY_SHOW_AFTER        = "1"
     $env:VICTORY_RESIDENCY         = "1"
     $env:VICTORY_D3D12_BACKGROUND  = "0"
     $env:VICTORY_PIPELINE_WORKERS  = "2"
+    $env:VICTORY_UNDER_WIDE        = "0"
+    $env:VICTORY_LAND_ECHO         = "0"
+    $env:VICTORY_CARD_AWAKE        = "0"
     $env:VICTORY_AMBIENT           = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR       = "1.5"
     $env:VICTORY_TEXTURE_GUARD     = "0"
     $env:VICTORY_TEXTURE_BACK      = "1"
     $env:VICTORY_THIN              = "0"
-    $env:VICTORY_UPLOAD_AHEAD      = "1"
+    $env:VICTORY_UPLOAD_AHEAD      = "0"
     $env:VICTORY_TEXTURE_NO_WAIT   = "1"
     $env:VICTORY_RELAY             = "2"
     $env:VICTORY_RELAY_COPY        = "1"
@@ -79,10 +82,8 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_INDIRECT_WINDOW   = "1"
     $env:VICTORY_INDIRECT_BATCH    = "2"
     $env:VICTORY_JOIN_COPIES       = "1"
-    $env:VICTORY_JOIN_PARTS        = "8"
     $env:VICTORY_MAP_THREADS       = "1"
     $env:VICTORY_TITLE_PRIORITIES  = "0"
-    $env:VICTORY_CARD_AWAKE        = "1"
     $env:VICTORY_FAST_CORES        = "1"
 }
 
@@ -158,7 +159,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v5.0 (BELOBUG 4eb6cfd + PORTS 1/2/5/6/7 + SHOW_AFTER + RESIDENCY) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v5.0.1 (BELOBUG 4eb6cfd + PORTS 1/2/6/7 + NVIDIA-SAFE + SHOW_AFTER) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
