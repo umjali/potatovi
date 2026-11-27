@@ -60,10 +60,12 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_PORT_CBV          = "0"
     $env:VICTORY_PORT_GUARD        = "1"
     $env:VICTORY_PORT_JOURNAL      = "1"
+    $env:VICTORY_LATE_WAIT         = "2"
     $env:VICTORY_SHOW_AFTER        = "1"
     $env:VICTORY_RESIDENCY         = "1"
     $env:VICTORY_D3D12_BACKGROUND  = "0"
     $env:VICTORY_PIPELINE_WORKERS  = "2"
+    $env:VICTORY_PIPELINE_BOOK     = "1"
     $env:VICTORY_UNDER_WIDE        = "0"
     $env:VICTORY_LAND_ECHO         = "0"
     $env:VICTORY_CARD_AWAKE        = "0"
@@ -159,7 +161,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v5.0.1 (BELOBUG 4eb6cfd + PORTS 1/2/6/7 + NVIDIA-SAFE + SHOW_AFTER) - Start: $nowStr")
+$banner.Add(" PotatoVI Launcher v5.0.2 (BELOBUG 4eb6cfd + PORTS 1/2/6/7 + LATE_WAIT=2 + SHOW_AFTER) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
