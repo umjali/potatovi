@@ -506,10 +506,18 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    if let Some([budget, used, shared_budget, shared_used]) = host.video_memory() {
+        // Under WDDM Shared GPU Memory pressure (>= 65%), allow ReBAR offload
+        // up to 92% VRAM instead of stopping at 80%, so 6 GB / 16 GB laptops
+        // use their remaining VRAM headroom rather than overflowing Shared RAM.
+        let vram_pct = if shared_budget > 0 && shared_used >= shared_budget / 100 * 65 {
+            92
+        } else {
+            80
+        };
+        if used + size > budget / 100 * vram_pct {
+            return None;
+        }
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);

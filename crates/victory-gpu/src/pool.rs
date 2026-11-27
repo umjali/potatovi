@@ -25,9 +25,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a texture VRAM block; pieces of more than half of one are not pooled
+/// (with blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Bytes of a staging upload block (Shared GPU Memory): 16 MiB instead of 64 MiB
+/// so ~48 MiB of live texture uploads pin ~64-96 MiB instead of 384-640 MiB.
+const STAGING_BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept under memory pressure.
 const SPARE: usize = 2;
 /// Empty staging blocks kept under memory pressure (1 = 64 MiB of Shared GPU Memory).
@@ -217,17 +220,20 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Bytes per block in this pool.
+    block_size: u64,
     /// Atomic cap consulted by [`rested`].
     limit: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
-        Pool::with_limit(most, &SPARES)
+        Pool::with_limit(most, BLOCK, &SPARES)
     }
 
-    const fn with_limit(most: usize, limit: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, limit }
+    const fn with_limit(most: usize, block_size: u64, limit: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, limit }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -246,9 +252,10 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        let bsize = self.block_size;
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { bsize } else { bsize / 2 } {
             return None;
         }
         self.rested(now);
@@ -283,7 +290,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(bsize)).count();
             if empty < ripe.ahead
                 && let Some(memory) = make()
             {
@@ -297,6 +304,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
+        let bsize = self.block_size;
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -304,7 +312,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(bsize), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -315,6 +323,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past `limit` (clamped by `self.most`).
     fn rested_with(&mut self, now: u64, limit: usize) {
+        let bsize = self.block_size;
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -322,7 +331,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(bsize);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -331,7 +340,7 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(bsize)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -359,8 +368,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, &SPARES));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, &STAGING_SPARES));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, BLOCK, &SPARES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, STAGING_BLOCK, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -378,7 +387,10 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [
+        lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20),
+        lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20),
+    ]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -399,7 +411,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer(STAGING_BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;

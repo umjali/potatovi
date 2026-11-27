@@ -329,6 +329,10 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Last scene depth SRV bound for `Role::Resolve` on this command list and
+    /// view heap: `(gpu_handle, [width, height], title_view_heap)`. Reused by
+    /// `Role::Miss` if `CS_RayMiss` doesn't directly bind a depth-typed SRV.
+    ambient_depth: Option<(D3D12_GPU_DESCRIPTOR_HANDLE, [u32; 2], usize)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -382,6 +386,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.ambient_depth = None;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2698,7 +2703,7 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -2825,6 +2830,7 @@ impl State {
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
+                self.ambient_depth = Some((depth, [seen.Width as u32, seen.Height], self.heaps[0]));
                 (Some(depth), [seen.Width as u32, seen.Height])
             }
             Role::Miss => {
@@ -2851,23 +2857,41 @@ impl State {
                             | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
                     )
                 };
-                let Some((seen, depth)) = usual_depth(MISS_DEPTH)
+                let matched = usual_depth(MISS_DEPTH)
                     .filter(|(d, _)| depth_like(d) && fits_miss(d))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 2)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 1)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && fits_miss(d)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && d.Width >= 128 && d.Height >= 72))
-                else {
+                    .map(|(seen, depth)| (depth, [seen.Width as u32, seen.Height]))
+                    .or_else(|| {
+                        self.ambient_depth
+                            .filter(|(_, _, h)| *h == self.heaps[0])
+                            .map(|(depth, sz, _)| (depth, sz))
+                    });
+                let Some((depth, sz)) = matched else {
                     crate::ambient::note_miss(MissNote::NotReady);
+                    let srvs: Vec<(u8, u32, u64, u32, i32)> = t
+                        .used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .filter_map(|u| {
+                            let (d, _) = entry(ResourceType::Srv, (u.slot, u.table_offset_dwords))?;
+                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                                .then_some((u.slot, u.table_offset_dwords, d.Width, d.Height, d.Format.0))
+                        })
+                        .take(16)
+                        .collect();
                     once!(
                         ?role,
                         of_size = ?[of.Width, u64::from(of.Height)],
                         of_fmt = of.Format.0,
+                        ?srvs,
                         "no stand-in for reflections: missing matching depth SRV"
                     );
                     return false;
                 };
-                (Some(depth), [seen.Width as u32, seen.Height])
+                (Some(depth), sz)
             }
             Role::Radiance | Role::Air => (None, [of.Width as u32, of.Height]),
         };
