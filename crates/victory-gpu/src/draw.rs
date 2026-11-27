@@ -2828,32 +2828,43 @@ impl State {
                 (Some(depth), [seen.Width as u32, seen.Height])
             }
             Role::Miss => {
+                // `reflect_light` scales coordinates by `size / float2(w, h)`, so
+                // 2x (half-res reflections), 1x (full-res / Series S), and 4x all work.
+                let fits_ratio = |d: &D3D12_RESOURCE_DESC, mul: u64| {
+                    let tol = mul.max(1);
+                    d.Width.abs_diff(of.Width * mul) <= tol
+                        && u64::from(d.Height).abs_diff(u64::from(of.Height) * mul) <= tol
+                };
                 let fits_miss = |d: &D3D12_RESOURCE_DESC| {
-                    d.Width.abs_diff(of.Width * 2) <= 1
-                        && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+                    fits_ratio(d, 2) || fits_ratio(d, 1) || fits_ratio(d, 4)
+                };
+                let depth32 = |d: &D3D12_RESOURCE_DESC| {
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    matches!(
+                        d.Format,
+                        DXGI_FORMAT_R32_TYPELESS
+                            | DXGI_FORMAT_D32_FLOAT
+                            | DXGI_FORMAT_R32G8X24_TYPELESS
+                            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                    )
                 };
                 let Some((seen, depth)) = usual_depth(MISS_DEPTH)
-                    .filter(|(d, _)| fits_miss(d))
-                    .or_else(|| {
-                        scan(ResourceType::Srv, &|d| {
-                            use windows::Win32::Graphics::Dxgi::Common::{
-                                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-                                DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
-                            };
-                            depth_like(d)
-                                && matches!(
-                                    d.Format,
-                                    DXGI_FORMAT_R32_TYPELESS
-                                        | DXGI_FORMAT_D32_FLOAT
-                                        | DXGI_FORMAT_R32G8X24_TYPELESS
-                                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-                                )
-                                && fits_miss(d)
-                        })
-                    })
+                    .filter(|(d, _)| depth_like(d) && fits_miss(d))
+                    .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 2)))
+                    .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 1)))
+                    .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && fits_miss(d)))
+                    .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && d.Width >= 128 && d.Height >= 72))
                 else {
                     crate::ambient::note_miss(MissNote::NotReady);
-                    once!(?role, "no stand-in for reflections: missing matching depth SRV");
+                    once!(
+                        ?role,
+                        of_size = ?[of.Width, u64::from(of.Height)],
+                        of_fmt = of.Format.0,
+                        "no stand-in for reflections: missing matching depth SRV"
+                    );
                     return false;
                 };
                 (Some(depth), [seen.Width as u32, seen.Height])

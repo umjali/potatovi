@@ -28,27 +28,64 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
-/// Blocks with nothing in them that are kept.
+/// Blocks with nothing in them that are kept under memory pressure.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// Empty staging blocks kept under memory pressure (1 = 64 MiB of Shared GPU Memory).
+const STAGING_SPARE: usize = 1;
+/// The same while the card has room ([`room`]): 4 GiB of them on >6 GiB cards.
 const SPARE_KEPT: usize = 64;
+/// Empty texture blocks kept on <=6 GiB VRAM cards (2 = 128 MiB).
+const SPARE_KEPT_SMALL_VRAM: usize = 2;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
-/// How many are kept now.
+/// Empty staging blocks kept on <=6 GiB VRAM cards (2 = 128 MiB).
+const STAGING_KEPT_SMALL_VRAM: usize = 2;
+/// How many empty texture blocks are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// How many empty staging blocks (Shared GPU Memory) are kept now.
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// Sets how many empty blocks stay, by the card's VRAM and WDDM Shared GPU
+/// Memory usage, and immediately reclaims any rested empty blocks past the
+/// new limit so 6 GB VRAM / 16 GB RAM GPUs never hoard 640-862 MB of idle
+/// blocks. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    let keep = crate::host::keep_freed();
+    let tex_spares = spares(memory, keep);
+    let stg_spares = staging_spares(memory, keep);
+    SPARES.store(tex_spares, Ordering::Relaxed);
+    STAGING_SPARES.store(stg_spares, Ordering::Relaxed);
+    let t = now();
+    lock(&TEXTURES).rested_with(t, tex_spares);
+    lock(&STAGING).rested_with(t, stg_spares);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const SMALL_VRAM: u64 = 6 << 30;
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, shared_budget, shared_used])
+            if keep
+                && u128::from(used) * 100 < u128::from(budget) * 85
+                && (shared_budget == 0 || u128::from(shared_used) * 100 < u128::from(shared_budget) * 70) =>
+        {
+            if budget <= SMALL_VRAM { SPARE_KEPT_SMALL_VRAM } else { SPARE_KEPT }
+        }
         _ => SPARE,
+    }
+}
+
+fn staging_spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const SMALL_VRAM: u64 = 6 << 30;
+    match memory {
+        Some([budget, used, shared_budget, shared_used])
+            if keep
+                && u128::from(used) * 100 < u128::from(budget) * 80
+                && (shared_budget == 0 || u128::from(shared_used) * 100 < u128::from(shared_budget) * 65) =>
+        {
+            if budget <= SMALL_VRAM { STAGING_KEPT_SMALL_VRAM } else { STAGING_KEPT }
+        }
+        _ => STAGING_SPARE,
     }
 }
 
@@ -180,11 +217,17 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Atomic cap consulted by [`rested`].
+    limit: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
+        Pool::with_limit(most, &SPARES)
+    }
+
+    const fn with_limit(most: usize, limit: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, limit }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -270,8 +313,8 @@ impl<B: Clone> Pool<B> {
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
+    /// blocks past `limit` (clamped by `self.most`).
+    fn rested_with(&mut self, now: u64, limit: usize) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -283,7 +326,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         // (Without a piece given back too, once there is less room.)
-        let most = SPARES.load(Ordering::Relaxed).min(self.most);
+        let most = limit.min(self.most);
         if any || most < self.spare {
             self.spare = most;
             let mut spare = 0;
@@ -298,6 +341,13 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    /// Makes the pieces that rested long enough free, and lets go of empty
+    /// blocks past `self.limit`.
+    fn rested(&mut self, now: u64) {
+        let limit = self.limit.load(Ordering::Relaxed);
+        self.rested_with(now, limit);
+    }
+
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -309,8 +359,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, &SPARES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -554,9 +604,18 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        let gib = 1u64 << 30;
+        // Large (> 6 GiB) VRAM card with headroom
+        assert_eq!(spares(Some([10 * gib, 8 * gib, 16 * gib, 4 * gib]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([10 * gib, 9 * gib, 16 * gib, 4 * gib]), true), SPARE);
+        // Shared GPU memory pressure >= 70% shrinks texture spares too
+        assert_eq!(spares(Some([10 * gib, 4 * gib, 10 * gib, 7 * gib]), true), SPARE);
+        // Small (<= 6 GiB) VRAM card stays capped to 2 blocks (128 MiB)
+        assert_eq!(spares(Some([5 * gib, 3 * gib, 7 * gib, 3 * gib]), true), SPARE_KEPT_SMALL_VRAM);
+        assert_eq!(staging_spares(Some([5 * gib, 3 * gib, 7 * gib, 3 * gib]), true), STAGING_KEPT_SMALL_VRAM);
+        // Shared >= 65% shrinks staging spares to 1 block (64 MiB)
+        assert_eq!(staging_spares(Some([5 * gib, 3 * gib, 10 * gib, 7 * gib]), true), STAGING_SPARE);
+        assert_eq!(spares(Some([10 * gib, 1 * gib, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 

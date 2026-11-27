@@ -112,10 +112,12 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_DYNAMIC_SLOTS            = "262144"
     $env:VICTORY_TEXBACK_ASYNC            = "1"
     $env:VICTORY_KEEP_FREED               = "1"
-    $env:VICTORY_WINDOW_KB                = "256"
+    $env:VICTORY_RIPE_BLOCKS              = "2"
+    $env:VICTORY_WINDOW_KB                = "1024"
     $env:VICTORY_WINDOW_TAILS             = "1"
-    $env:VICTORY_WINDOWS_BAR_MB           = "384"
+    $env:VICTORY_WINDOWS_BAR_MB           = "512"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "128"
+    $env:VICTORY_AUTO_WARM                = "1"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
     $env:VICTORY_CARD_COMPARE_JOIN        = "1"
@@ -193,7 +195,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.4.2 (SKIP CRASH SHADER 1382c877 + FULL MIPS FACE FIX + SPECULAR EXEC-INDIRECT + F1/' MENU) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.5 (SHARED/VRAM POOL CAP + 1MB WINDOW GRID + SPECULAR FIX + AUTO-WARM + F1/' MENU) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
@@ -203,6 +205,23 @@ Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object {
 $banner.Add("========================================================================")
 
 [System.IO.File]::WriteAllLines($Log, $banner, [System.Text.UTF8Encoding]::new($false))
+
+$UsedList = if ($CacheDir) { Join-Path $CacheDir "pipelines\early-pipelines.txt" } else { "" }
+if ($env:VICTORY_AUTO_WARM -ne "0" -and $UsedList -and (Test-Path $UsedList)) {
+    if ($Hidden) {
+        $wpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $wpsi.FileName = "cmd.exe"
+        $wpsi.Arguments = "/d /c `"`"$Exe`" warm --used --jobs 4 >> `"$Log`" 2>&1`""
+        $wpsi.UseShellExecute = $false
+        $wpsi.CreateNoWindow = $true
+        $wp = [System.Diagnostics.Process]::Start($wpsi)
+        if ($wp) { $wp.WaitForExit(180000) | Out-Null }
+    } else {
+        Write-Host "[PotatoVI] Checking incremental shader warmup..." -ForegroundColor DarkCyan
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Exe warm --used --jobs 4 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $Log -Append
+    }
+}
 
 if ($Hidden) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo

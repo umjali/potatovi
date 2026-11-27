@@ -27,7 +27,7 @@ use super::{Host, HostList, transition};
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const COLUMNS: u32 = 62;
-const ROWS: usize = 21;
+const ROWS: usize = 22;
 const LINES: u32 = ROWS as u32 + 5;
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
@@ -44,28 +44,29 @@ const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    // Live on-the-fly settings (take effect immediately on the next frame)
-    Item { var: "VICTORY_PANEL", label: "F3 HUD PANEL", values: ON_OFF, live: true },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS TOP LINE", values: ON_OFF, live: true },
-    Item { var: "VICTORY_AMBIENT", label: "AMBIENT LIGHT", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
-    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "SPECULAR GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "AMBIENT FOG CAP", values: &[("0.8", "0.8"), ("1.2", "1.2"), ("1.5", "1.5"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEX VRAM CAP PCT", values: &[("88", "88%"), ("85", "85%"), ("80", "80%"), ("90", "90%"), ("94", "94%")], live: true },
-    Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER WAIT MS", values: &[("500", "500"), ("250", "250"), ("100", "100"), ("0", "0")], live: true },
-    Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEXBACK", values: ON_OFF, live: true },
-    // Launcher / startup settings (saved to potatovi-settings.txt; apply on restart)
-    Item { var: "VICTORY_MENU_PRESET", label: "POTATOVI PRESET", values: &[("low", "LOW (6GB)"), ("mid", "MID (540P)"), ("high", "HIGH (SERIES X)")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE PROFILE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
-    Item { var: "VICTORY_RENDER_SCALE", label: "RENDER SCALE", values: &[("0.5", "0.50 (540P)"), ("0.3334", "0.33 (360P)"), ("0.2334", "0.23 (252P)"), ("0.6667", "0.67 (720P)"), ("", "AUTO")], live: false },
-    Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEXTURE DIM", values: &[("512", "512PX"), ("256", "256PX"), ("1024", "1024PX"), ("", "FULL (NATIVE)")], live: false },
-    Item { var: "VICTORY_LOD_BIAS", label: "MIP LOD BIAS", values: &[("", "0 (DEFAULT)"), ("1.0", "1.0"), ("2.0", "2.0"), ("3.0", "3.0")], live: false },
-    Item { var: "VICTORY_DYNAMIC_SLOTS", label: "NVIDIA DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
-    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR WINDOWS MB", values: &[("512", "512 MB"), ("1024", "1024 MB"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_WINDOW_KB", label: "WINDOW GRID KB", values: &[("256", "256 KB"), ("512", "512 KB"), ("1024", "1024 KB"), ("4096", "4096 KB")], live: false },
+    // LIVE settings (verified atomic/mutex setters: apply immediately on next frame)
+    Item { var: "VICTORY_PANEL", label: "HUD DEBUG PANEL (F3)", values: ON_OFF, live: true },
+    Item { var: "VICTORY_FPS_LINE", label: "MINI FPS BAR", values: ON_OFF, live: true },
+    Item { var: "VICTORY_AMBIENT", label: "INDIRECT LIGHT (GI)", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "INDOOR FOG CAP (GI)", values: &[("0.8", "0.8"), ("1.2", "1.2"), ("1.5", "1.5"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "VRAM TEXTURE LIMIT", values: &[("80", "80% (SAFE)"), ("85", "85%"), ("88", "88%"), ("90", "90%"), ("75", "75% (TIGHT)")], live: true },
+    Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER COMPILE WAIT", values: &[("500", "500 MS"), ("250", "250 MS"), ("100", "100 MS"), ("0", "0 MS")], live: true },
+    Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEX READBACK", values: ON_OFF, live: true },
+    // RESTART settings (saved to potatovi-settings.txt; require SAVE AND RESTART NOW)
+    Item { var: "VICTORY_MENU_PRESET", label: "PRESET PROFILE", values: &[("low", "LOW (6GB)"), ("mid", "MID (540P)"), ("high", "HIGH (SERIES X)")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE TARGET", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
+    Item { var: "VICTORY_RENDER_SCALE", label: "3D RENDER SCALE", values: &[("0.5", "0.50 (540P)"), ("0.3334", "0.33 (360P)"), ("0.6667", "0.67 (720P)"), ("0.2334", "0.23 (252P)"), ("", "AUTO (NATIVE)")], live: false },
+    Item { var: "VICTORY_LOD_BIAS", label: "TEXTURE MIP BIAS", values: &[("1.0", "1.0 (SAFE)"), ("", "0 (NATIVE)"), ("2.0", "2.0 (LOW)"), ("3.0", "3.0 (POTATO)")], live: false },
+    Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEX DIM (WARN)", values: &[("", "FULL (SAFE)"), ("1024", "1024PX"), ("512", "512PX"), ("256", "256PX")], live: false },
+    Item { var: "VICTORY_DYNAMIC_SLOTS", label: "DESCRIPTOR DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
+    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR VRAM WINDOWS", values: &[("512", "512 MB"), ("384", "384 MB"), ("1024", "1024 MB"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_WINDOW_KB", label: "MEM WINDOW GRID", values: &[("1024", "1024 KB (SAFE)"), ("512", "512 KB"), ("256", "256 KB"), ("4096", "4096 KB")], live: false },
     Item { var: "VICTORY_LOW_DRAW_DISTANCE", label: "LOW DRAW DISTANCE", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_CARD_BUFFERS_MB", label: "CARD BUFFERS MB", values: &[("640", "640 MB"), ("512", "512 MB"), ("768", "768 MB"), ("1024", "1024 MB")], live: false },
-    Item { var: "VICTORY_RT_MISS", label: "RT MISS (NO RT)", values: ON_OFF, live: false },
-    Item { var: "VICTORY_D3D12_DRED", label: "DRED DIAGNOSTICS", values: &[("light", "LIGHT"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_CARD_BUFFERS_MB", label: "GPU BUFFER CACHE", values: &[("640", "640 MB"), ("512", "512 MB"), ("768", "768 MB"), ("1024", "1024 MB")], live: false },
+    Item { var: "VICTORY_RT_MISS", label: "SKIP RAY TRACING", values: ON_OFF, live: false },
+    Item { var: "VICTORY_AUTO_WARM", label: "AUTO WARM ON BOOT", values: ON_OFF, live: false },
+    Item { var: "VICTORY_D3D12_DRED", label: "DRED CRASH TRACE", values: &[("light", "LIGHT"), ("0", "OFF")], live: false },
 ];
 
 const ACTIONS: [&str; 4] = [
@@ -311,10 +312,10 @@ impl Menu {
         }
         let values: Vec<String> = ITEMS.iter().map(|i| {
             let v = get(i.var);
-            if v.is_empty() && i.var == "VICTORY_TEXBACK_ASYNC" {
+            if v.is_empty() && matches!(i.var, "VICTORY_TEXBACK_ASYNC" | "VICTORY_FPS_LINE" | "VICTORY_AUTO_WARM") {
                 "1".to_owned()
-            } else if v.is_empty() && i.var == "VICTORY_FPS_LINE" {
-                "1".to_owned()
+            } else if v.is_empty() && matches!(i.var, "VICTORY_PANEL" | "VICTORY_RT_MISS") {
+                "0".to_owned()
             } else {
                 v
             }
@@ -339,7 +340,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.4 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V8.5 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];
@@ -349,13 +350,13 @@ impl Menu {
                 let value = &self.values[row];
                 let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
                 let mark = if *value != self.started[row] {
-                    if item.live { " *LIVE" } else { " *" }
+                    if item.live { " *LIVE" } else { " *RESTART" }
                 } else if item.live {
                     " LIVE"
                 } else {
                     ""
                 };
-                format!("{cursor} {:<24} < {shown} >{mark}", item.label)
+                format!("{cursor} {:<22} < {shown} >{mark}", item.label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
@@ -432,6 +433,26 @@ impl Menu {
             })
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
+        // If the user switched PRESET PROFILE in this session, drop stale
+        // preset-managed overrides from older files so the new preset applies
+        // cleanly (while keeping anything explicitly changed in this session).
+        let preset_changed = ITEMS
+            .iter()
+            .enumerate()
+            .any(|(i, item)| item.var == "VICTORY_MENU_PRESET" && self.values[i] != self.started[i]);
+        if preset_changed {
+            kept.retain(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "VICTORY_RENDER_SCALE"
+                        | "VICTORY_LOD_BIAS"
+                        | "VICTORY_MAX_TEX_DIM"
+                        | "VICTORY_TEXTURE_ROOM_PERCENT"
+                        | "VICTORY_CARD_BUFFERS_MIN_MB"
+                        | "VICTORY_CARD_BUFFERS_MIN_KB"
+                )
+            });
+        }
         for (i, item) in ITEMS.iter().enumerate() {
             if self.values[i] == self.started[i] {
                 continue;

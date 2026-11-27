@@ -1688,6 +1688,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
+    // Guard WDDM Shared GPU Memory BEFORE the texture_floor_bytes fast-path:
+    // on 6 GB VRAM / 16 GB RAM laptops, Shared >= 78% leads straight to
+    // 0x887A0007 even when `filled < floor`.
+    if let Some([_, _, shared_budget, shared_used]) = memory
+        && shared_budget > 0
+        && shared_used >= shared_budget / 100 * 78
+    {
+        return false;
+    }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
@@ -1696,12 +1705,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used. Also guard WDDM Shared GPU Memory at 78% so 6 GB VRAM / 16 GB RAM
-        // laptops never hit `0x887A0007` shared-memory OOM.
-        Some([budget, used, shared_budget, shared_used]) => {
-            if shared_budget > 0 && shared_used >= shared_budget / 100 * 78 {
-                return false;
-            }
+        // used.
+        Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
@@ -2054,11 +2059,31 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+        Some([budget, used, shared_budget, shared_used]) if keep => {
+            // Do not let fragmented empty holes inside resident pool heaps mask
+            // real VRAM saturation (>= 88% raw VRAM) from `vram_keep`.
+            let room_credit = if budget > 0 && used >= budget / 100 * 88 {
+                0
+            } else {
+                crate::pool::texture_room()
+            };
+            let effective = used.saturating_sub(room_credit)
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            let (mut ms, mut bytes) = crate::host::vram_keep(budget, effective);
+            // Also evict idle textures (and their host staging copies) when WDDM
+            // Shared GPU Memory climbs past 75% so 6 GB / 16 GB laptops stay
+            // well below 0x887A0007 eviction resets.
+            if shared_budget > 0 {
+                if shared_used >= shared_budget / 100 * 82 {
+                    ms = ms.min(1_500);
+                    bytes = if bytes == u64::MAX { 512 << 20 } else { bytes.max(512 << 20) };
+                } else if shared_used >= shared_budget / 100 * 75 {
+                    ms = ms.min(5_000);
+                    bytes = if bytes == u64::MAX { 256 << 20 } else { bytes.max(256 << 20) };
+                }
+            }
+            (ms, bytes)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
