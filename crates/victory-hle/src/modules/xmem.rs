@@ -19,9 +19,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -59,14 +60,94 @@ const PAGES_64K_BIT: u32 = 0x40_0000;
 const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// The host's protection constants and `PAGE_GUARD`. Above them the console
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
-/// dropped too: our GPU side reads this memory through the CPU.
+/// dropped on the host VirtualAlloc2 call, but preserved in [`GDK_MEM_CLASSES`]
+/// for Phase 5 GDK split-memory routing (`PAGE_GPU_READONLY`, `PAGE_GPU_COHERENT`,
+/// `PAGE_WRITECOMBINE`).
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Console GDK protection bits preserved before masking for Windows.
+const PAGE_NOCACHE_BIT: u32 = 0x200;
+const PAGE_WRITECOMBINE_BIT: u32 = 0x400;
+const PAGE_GPU_READONLY_BIT: u32 = 0x1_0000;
+const PAGE_GPU_COHERENT_BIT: u32 = 0x2_0000;
+
+/// Recorded Xbox GDK memory intent for a virtual allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdkMemClass {
+    pub size: usize,
+    pub raw_protect: u32,
+    pub raw_flags: u64,
+    pub raw_kind: u32,
+}
+
+impl GdkMemClass {
+    pub const fn gpu_readonly(self) -> bool {
+        self.raw_protect & PAGE_GPU_READONLY_BIT != 0
+    }
+    pub const fn gpu_coherent(self) -> bool {
+        self.raw_protect & PAGE_GPU_COHERENT_BIT != 0
+    }
+    pub const fn write_combine(self) -> bool {
+        self.raw_protect & PAGE_WRITECOMBINE_BIT != 0
+    }
+    pub const fn nocache(self) -> bool {
+        self.raw_protect & PAGE_NOCACHE_BIT != 0
+    }
+}
+
+/// Virtual ranges allocated via `XMemVirtualAlloc` with their original GDK
+/// protection/flag bits (base -> class).
+static GDK_MEM_CLASSES: LazyLock<Mutex<BTreeMap<usize, GdkMemClass>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Tracks unique `(raw_protect, raw_flags)` signatures seen so we log a concise
+/// GDK memory-class audit once per unique class + size milestones.
+static GDK_CLASS_AUDIT: LazyLock<Mutex<HashMap<(u32, u64), (u64, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn record_gdk_mem_class(base: usize, size: usize, raw_kind: u32, raw_flags: u64, raw_protect: u32) {
+    let class = GdkMemClass { size, raw_protect, raw_flags, raw_kind };
+    GDK_MEM_CLASSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base, class);
+    let mut audit = GDK_CLASS_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = audit.entry((raw_protect, raw_flags)).or_insert((0, 0));
+    entry.0 += 1;
+    entry.1 += size as u64;
+    let (count, total_bytes) = *entry;
+    if count == 1 || count.is_power_of_two() && count <= 64 {
+        tracing::info!(
+            at = format_args!("{base:#x}"),
+            size_kb = size >> 10,
+            raw_protect = format_args!("{raw_protect:#x}"),
+            raw_flags = format_args!("{raw_flags:#x}"),
+            raw_kind = format_args!("{raw_kind:#x}"),
+            gpu_ro = class.gpu_readonly(),
+            gpu_coh = class.gpu_coherent(),
+            wc = class.write_combine(),
+            count,
+            total_mb = total_bytes >> 20,
+            "gdk memory class audit (XMemVirtualAlloc)"
+        );
+    }
+}
+
+/// Looks up the recorded Xbox GDK memory class containing `address`, if any.
+pub fn gdk_mem_class(address: usize) -> Option<GdkMemClass> {
+    let map = GDK_MEM_CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .filter(|(base, c)| address < base.saturating_add(c.size))
+        .map(|(_, c)| *c)
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// `MEM_COALESCE_PLACEHOLDERS` from winnt.h (not in windows-sys' memory module).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -109,6 +190,8 @@ fn virtual_alloc(
     protect: u32,
     on_commit: impl FnOnce(usize, usize),
 ) -> *mut c_void {
+    let raw_kind = kind;
+    let raw_protect = protect;
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -179,6 +262,9 @@ fn virtual_alloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() {
+        record_gdk_mem_class(at as usize, size, raw_kind, flags, raw_protect);
     }
     // Memory committed for the title: the GPU side's notes that blocks there
     // are uncommitted go (`VICTORY_ABSENT_ONCE`).
@@ -1081,46 +1167,103 @@ thread_local! {
 }
 
 /// [`map_alias`] itself; the caller counts it for the frame log.
+/// Coalesces consecutive pages from the same section into one `map()` call
+/// (just like `map_pages` does) to minimize kernel view syscalls and TLB flushes.
 fn alias(to: usize, from: usize, len: usize) -> bool {
     use victory_gpu::framelog::{T, add};
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
+    if from == 0 || len == 0 {
+        return true;
+    }
+    let mut k = 0;
+    while k < len {
         let at = from + k;
-        let Some(slice) = physical
+        let Some((first_slice, view_avail)) = physical
             .views
             .range(..=at)
             .next_back()
             .filter(|(base, (size, _))| at < *base + size)
-            .map(|(base, (_, s))| Slice {
-                index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
+            .map(|(base, (size, s))| {
+                let slice = Slice {
+                    index: s.index + (at - base) / PAGE,
+                    section: s.section.clone(),
+                };
+                let avail = (*base + *size - at).min(len - k);
+                (slice, avail)
             })
         else {
             return false;
         };
-        // Counted only: whether this page follows the one mapped just
-        // before, in address and in its section (one view could show
-        // both), or is that very page again (no view can).
-        let (section, index) = (Arc::as_ptr(&slice.section) as usize, slice.index);
-        let (after, last_section, last_index) = ALIASED.get();
-        add(T::RemapAliasPages, 1);
-        if after == to + k && last_section == section {
-            if index == last_index + 1 {
-                add(T::RemapAliasRunPages, 1);
-            } else if index == last_index {
-                add(T::RemapAliasSamePages, 1);
-            }
+        // Extend across adjacent views that continue the exact same section run.
+        let mut run_bytes = (view_avail / PAGE).max(1) * PAGE;
+        run_bytes = run_bytes.min(len - k);
+        while k + run_bytes < len {
+            let next_at = from + k + run_bytes;
+            let next_idx = first_slice.index + run_bytes / PAGE;
+            let Some(extra) = physical
+                .views
+                .range(..=next_at)
+                .next_back()
+                .filter(|(base, (size, s))| {
+                    next_at < *base + size
+                        && Arc::ptr_eq(&s.section, &first_slice.section)
+                        && s.index + (next_at - *base) / PAGE == next_idx
+                })
+                .map(|(base, (size, _))| (*base + *size - next_at).min(len - (k + run_bytes)))
+            else {
+                break;
+            };
+            let step = (extra / PAGE).max(1) * PAGE;
+            run_bytes = (run_bytes + step).min(len - k);
         }
-        ALIASED.set((to + k + PAGE, section, index));
-        if !map(&mut physical, to + k, PAGE, slice) {
+        // Preserve per-page frame log telemetry identically.
+        let pages_in_run = run_bytes.div_ceil(PAGE);
+        let section_ptr = Arc::as_ptr(&first_slice.section) as usize;
+        for p in 0..pages_in_run {
+            let index = first_slice.index + p;
+            let dst = to + k + p * PAGE;
+            let (after, last_section, last_index) = ALIASED.get();
+            add(T::RemapAliasPages, 1);
+            if after == dst && last_section == section_ptr {
+                if index == last_index + 1 {
+                    add(T::RemapAliasRunPages, 1);
+                } else if index == last_index {
+                    add(T::RemapAliasSamePages, 1);
+                }
+            }
+            ALIASED.set((dst + PAGE, section_ptr, index));
+        }
+        if run_bytes > PAGE {
+            // Merge adjacent placeholders left by previous per-page unmaps so one
+            // `MapViewOfFile3` covers the whole contiguous run; if coalescing isn't
+            // applicable (e.g. already one placeholder), Windows ignores it harmlessly.
+            // SAFETY: acts only on placeholders we just unmapped in `[to, to + len)`.
+            unsafe {
+                VirtualFree(
+                    (to + k) as *mut c_void,
+                    run_bytes,
+                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                );
+            }
+            if !map(&mut physical, to + k, run_bytes, first_slice.clone()) {
+                // Fallback: map page by page if placeholder boundaries prevented coalescing.
+                for p in 0..pages_in_run {
+                    let s = Slice {
+                        section: first_slice.section.clone(),
+                        index: first_slice.index + p,
+                    };
+                    if !map(&mut physical, to + k + p * PAGE, PAGE, s) {
+                        return false;
+                    }
+                }
+            }
+        } else if !map(&mut physical, to + k, PAGE, first_slice) {
             return false;
         }
+        k += run_bytes;
     }
     true
 }
@@ -1964,5 +2107,65 @@ mod tests {
             // SAFETY: clean up placeholder reservation.
             unsafe { VirtualFree(base, 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn gdk_mem_class_preserves_console_protection_bits() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE | PAGE_GPU_READONLY_BIT | PAGE_WRITECOMBINE_BIT,
+        );
+        assert!(!base.is_null());
+        let cls = gdk_mem_class(base as usize + 128).expect("recorded GDK memory class");
+        assert!(cls.gpu_readonly());
+        assert!(cls.write_combine());
+        assert!(!cls.gpu_coherent());
+        assert_eq!(cls.raw_flags, GRAPHICS);
+        // SAFETY: we own this allocation.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn alias_coalesces_consecutive_pages_even_across_split_placeholders() {
+        let pages = allocate(3);
+        let src = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        let dst = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!src.is_null() && !dst.is_null());
+        assert_eq!(XMemMapPhysicalPages(src, 3, pages.as_ptr()), src);
+        // Split `dst` into 3 individual 64 KiB placeholders by mapping page-by-page first.
+        for i in 0..3 {
+            let p = dst.wrapping_byte_add(i * PAGE);
+            assert_eq!(XMemMapPhysicalPages(p, 1, &pages[i]), p);
+        }
+        // Write distinct markers through `src`, then alias all 3 pages into `dst` in one call.
+        for i in 0..3u32 {
+            // SAFETY: mapped read-write.
+            unsafe { src.wrapping_byte_add(i as usize * PAGE).cast::<u32>().write(0xA000 + i) };
+        }
+        assert!(map_alias(dst as u64, src as u64, (3 * PAGE) as u64));
+        for i in 0..3u32 {
+            // SAFETY: aliased read-write to the same physical pages.
+            let val = unsafe { dst.wrapping_byte_add(i as usize * PAGE).cast::<u32>().read() };
+            assert_eq!(val, 0xA000 + i);
+        }
+        // Clean up.
+        assert_eq!(XMemMapPhysicalPages(dst, 3, std::ptr::null()), dst);
+        assert_eq!(XMemMapPhysicalPages(src, 3, std::ptr::null()), src);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 }

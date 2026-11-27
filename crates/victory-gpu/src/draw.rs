@@ -1104,6 +1104,37 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// Whether 256-byte-aligned table constant buffers inside in-place (Port 1)
+/// memory bind directly to their GPU address with zero `list.scratch()` /
+/// `Step::Fill` CPU copy (`VICTORY_PORT_TABLE_CBV=1`; off by default).
+fn port_table_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_TABLE_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Counters for `VICTORY_PORT_TABLE_CBV=1`: [direct_hits, unaligned_misses, non_inplace_misses].
+static PORT_TABLE_CBV_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn log_port_table_cbv() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Relaxed);
+    if now < last + 10_000 || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let direct = PORT_TABLE_CBV_STATS[0].load(Relaxed);
+    let unaligned = PORT_TABLE_CBV_STATS[1].load(Relaxed);
+    let other = PORT_TABLE_CBV_STATS[2].load(Relaxed);
+    tracing::info!(
+        direct,
+        unaligned,
+        other,
+        "VICTORY_PORT_TABLE_CBV=1: aligned in-place table CBVs bound zero-copy (vs unaligned/non-inplace fills)"
+    );
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -4404,6 +4435,32 @@ fn low_draw_distance_skipped(p: &HostPipeline) -> bool {
                             shadow.refresh(list, address, u64::from(size));
                             host.constant_at(index, gpu, size);
                             continue;
+                        }
+                        // Zero-copy Port-1 / in-place table CBVs: when the constant buffer
+                        // already lives in GPU-visible in-place memory and is 256-byte aligned,
+                        // bind directly without `list.scratch()` or a CPU `Step::Fill` copy!
+                        if port_table_cbv() {
+                            let aligned_size = u64::from(size).max(1).next_multiple_of(256);
+                            if let Some(shadow) = crate::shadow::find(address, aligned_size) {
+                                if shadow.is_in_place() {
+                                    let gpu = shadow.gpu(address);
+                                    if gpu.is_multiple_of(256) && shadow.left(address) >= aligned_size {
+                                        if list.first_use(std::sync::Arc::as_ptr(&shadow) as usize) {
+                                            list.keep(&shadow.buffer);
+                                        }
+                                        host.constant_at(index, gpu, size);
+                                        PORT_TABLE_CBV_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        log_port_table_cbv();
+                                        continue;
+                                    }
+                                    PORT_TABLE_CBV_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    PORT_TABLE_CBV_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            } else {
+                                PORT_TABLE_CBV_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            log_port_table_cbv();
                         }
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                             host.make_null(index);

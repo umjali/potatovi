@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v7.0-Phase3.1 SPLIT-MEMORY (1080p Crisp Compact UI + 252p/360p 3D + Indirect Low-DD)
+# PotatoVI Launcher v7.1-Phase4 GDK-SPLIT-MEM (ReBAR GPU_UPLOAD + Port1 Table-CBV + DiffSync + Coalesced Alias)
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -69,6 +69,7 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_LATE_WAIT           = "2"
     $env:VICTORY_SCRATCH_SPARE_MB    = "64"
     $env:VICTORY_PORT_CONSTANTS      = "1"
+    $env:VICTORY_PORT_TABLE_CBV      = "1"
     $env:VICTORY_PORT_DESCRIPTORS    = "1"
     $env:VICTORY_SYNC_BESIDE         = "1"
     $env:VICTORY_HEAP_SYNC_CUT       = "1"
@@ -79,6 +80,9 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_SEGMENTS_ACROSS     = "1"
     $env:VICTORY_BVH_NO_HIT          = "1"
     $env:VICTORY_MERGE_RUNS          = "4096"
+    $env:VICTORY_WINDOW_UPLOAD       = "1"
+    $env:VICTORY_COPY_CHANGED        = "1"
+    $env:VICTORY_REMAP_SPLIT         = "late"
     $env:VICTORY_AMBIENT             = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR         = "1.5"
     $env:VICTORY_TEXTURE_GUARD       = "1"
@@ -138,7 +142,7 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_LOW_MEM                  = "1"
     $env:VICTORY_CARD_BUFFERS_MB          = "640"
-    $env:VICTORY_CARD_WINDOWS_MB          = "0"
+    $env:VICTORY_CARD_WINDOWS_MB          = "192"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "512"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "82"
@@ -160,7 +164,7 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_LEVELS_MIN_KB            = "128"
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_CARD_BUFFERS_MB          = "640"
-    $env:VICTORY_CARD_WINDOWS_MB          = "0"
+    $env:VICTORY_CARD_WINDOWS_MB          = "192"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1024"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "85"
@@ -211,7 +215,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v7.0-Phase3.1 SPLIT-MEMORY (1080p Compact UI + 252p/360p 3D + Indirect Low-DD + INPLACE=640MB) - Start: $nowStr")
+$banner.Add(" PotatoVI v7.1-Phase4 GDK-SPLIT-MEM (ReBAR GPU_UPLOAD + Port1 Table-CBV + DiffSync + Coalesced Alias + GdkMemClass) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

@@ -3237,6 +3237,12 @@ impl Shadow {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
     }
 
+    /// Whether this buffer is opened directly in place over title memory
+    /// (zero-copy `OpenExistingHeapFromAddress1` / Port 1).
+    pub(crate) fn is_in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
