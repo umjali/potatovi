@@ -15,7 +15,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Exe      = Join-Path $RepoRoot "target\release\victory.exe"
+$ExeDiag  = Join-Path $RepoRoot "target\diag\victory.exe"
+$ExeRel   = Join-Path $RepoRoot "target\release\victory.exe"
+$Exe      = if (Test-Path $ExeDiag) { $ExeDiag } else { $ExeRel }
 
 if (-not (Test-Path $Exe)) {
     Write-Error "Binary not found at $Exe. Build it first with: cargo build --release -p victory"
@@ -55,6 +57,7 @@ $env:VICTORY_NO_WATCHDOG = "1"
 $env:VICTORY_PANEL       = "1"
 
 function Set-NvidiaCoreFlags {
+    $env:VICTORY_D3D12_DRED               = "light"
     $env:VICTORY_LIBRARY_LOCK             = "1"
     $env:VICTORY_PIPELINE_WORKERS         = "4"
     $env:VICTORY_LIBRARY_TRIM             = "0"
@@ -94,6 +97,7 @@ function Set-NvidiaCoreFlags {
 if ($EffectiveProfile -eq "low") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
+    $env:VICTORY_MAX_TEX_DIM          = "512"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
     $env:VICTORY_TEXTURE_ROOM_PERCENT = "88"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
@@ -122,7 +126,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.0.2 (Pure VI-BR-PORT Series S 720p->1080p + LIBRARY_LOCK=1 + 4W + 500ms Wait + 6GB/Offline) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.1 (NO-RT-COMPILE FIX + DRED=light + Series S 720p->1080p + 512px 6GB Cap + Offline) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (RT_MISS=1)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

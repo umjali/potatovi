@@ -367,13 +367,9 @@ fn ray_programs_are_known_by_name() {
     assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."), RayOnly::No);
 }
 
-/// Whether a dispatch of `this` is left out because it only serves rays,
-/// and nothing they could hit is there: every ray is a miss
-/// (`VICTORY_RT_MISS=1`) and the structure builder is off. Each kind runs
-/// anyway with its switch: `VICTORY_RT_SKIN=1`, `VICTORY_RT_RESOLVE=1`, `VICTORY_RT_TRACE=1`,
-/// `VICTORY_ACTIVATE_RAYS=1`.
+/// Whether a `RayOnly` classification is skipped under the current environment.
 #[cfg(windows)]
-pub(crate) fn skips_rt_skin(this: This) -> bool {
+fn is_rt_only_skipped(kind: RayOnly) -> bool {
     fn off(switch: &str) -> bool {
         victory_shader::emit::rt_miss()
             && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
@@ -385,10 +381,7 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     static SHADOW: OnceLock<bool> = OnceLock::new();
     static LOW_DD: OnceLock<bool> = OnceLock::new();
-    if this.is_null() {
-        return false;
-    }
-    match pipeline(this).rt_only {
+    match kind {
         RayOnly::No => false,
         RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
         RayOnly::Resolve => *RESOLVE.get_or_init(|| off("VICTORY_RT_RESOLVE")),
@@ -402,6 +395,19 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
             std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
         }),
     }
+}
+
+/// Whether a dispatch of `this` is left out because it only serves rays,
+/// and nothing they could hit is there: every ray is a miss
+/// (`VICTORY_RT_MISS=1`) and the structure builder is off. Each kind runs
+/// anyway with its switch: `VICTORY_RT_SKIN=1`, `VICTORY_RT_RESOLVE=1`, `VICTORY_RT_TRACE=1`,
+/// `VICTORY_ACTIVATE_RAYS=1`.
+#[cfg(windows)]
+pub(crate) fn skips_rt_skin(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    is_rt_only_skipped(pipeline(this).rt_only)
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -700,13 +706,27 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
-    #[cfg(windows)]
-    known::note(host.key(), &shaders, host.graphics.as_deref());
-    #[cfg(windows)]
-    make::early(&host);
-    #[cfg(windows)]
     let builder = of_builder(&shaders);
+    #[cfg(windows)]
+    let rt_only = shaders
+        .iter()
+        .filter(|s| s.stage == "compute")
+        .map(|s| for_rays(&s.container))
+        .find(|k| *k != RayOnly::No)
+        .unwrap_or(RayOnly::No);
+    #[cfg(windows)]
+    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    // Never compile or book-record skipped ray-tracing compute pipelines
+    // (`CS_RaytracingResolve*`, `CSComputeSkinning*`, BVH traces/builder):
+    // compiling ~1,000 unused CS_RaytracingResolve shaders on NVIDIA causes
+    // 0x887A0007 device resets and starves real cutscene/lighting pipelines!
+    #[cfg(windows)]
+    let skip_early = is_rt_only_skipped(rt_only) || (builder && !builder_runs());
+    #[cfg(windows)]
+    if !skip_early {
+        known::note(host.key(), &shaders, host.graphics.as_deref());
+        make::early(&host);
+    }
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
@@ -722,7 +742,7 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
-        rt_only: shaders.iter().filter(|s| s.stage == "compute").map(|s| for_rays(&s.container)).find(|k| *k != RayOnly::No).unwrap_or(RayOnly::No),
+        rt_only,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
