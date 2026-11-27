@@ -1,5 +1,5 @@
-# ============================================================================
-# PotatoVI Launcher v5.0 (Belobug a-publier 4eb6cfd + PotatoVI 6GB/16GB/Offline)
+﻿# ============================================================================
+# PotatoVI Launcher v6.0 DEFINITIVE NVIDIA (fxceless 1f5d17a + PotatoVI RTX 3050 6GB/16GB)
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -16,7 +16,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Exe = Join-Path $RepoRoot "target\release\victory.exe"
+$Exe      = Join-Path $RepoRoot "target\release\victory.exe"
+$DenyFile = Join-Path $RepoRoot "diagnostics\deny-raytracing-resolve.txt"
 
 if (-not (Test-Path $Exe)) {
     Write-Error "Binary not found at $Exe. Build it first with: cargo build --release -p victory"
@@ -55,42 +56,61 @@ $env:VICTORY_NO_LOOPBACK = "1"
 $env:VICTORY_FPS_COUNTER = "1"
 
 function Set-SeriesXCoreFlags {
-    $env:VICTORY_PORT_CONSTANTS    = "1"
-    $env:VICTORY_PORT_DESCRIPTORS  = "1"
-    $env:VICTORY_PORT_CBV          = "0"
-    $env:VICTORY_PORT_GUARD        = "1"
-    $env:VICTORY_PORT_JOURNAL      = "1"
-    $env:VICTORY_LATE_WAIT           = "2"
-    $env:VICTORY_SHOW_AFTER          = "1"
-    $env:VICTORY_RESIDENCY           = "1"
-    $env:VICTORY_D3D12_BACKGROUND    = "0"
+    if (Test-Path $DenyFile) {
+        $env:VICTORY_DENY_PIPELINES_FILE = $DenyFile
+    }
     $env:VICTORY_PIPELINE_WORKERS    = "1"
     $env:VICTORY_LIBRARY_LOCK        = "1"
     $env:VICTORY_LIBRARY_TRIM        = "0"
     $env:VICTORY_PIPELINE_WAIT_MS    = "25"
-    $env:VICTORY_SCREEN_WAIT_MS      = "50"
-    $env:VICTORY_WAIT_RESIDENT       = "0"
-    $env:VICTORY_UNDER_WIDE          = "0"
-    $env:VICTORY_LAND_ECHO           = "0"
-    $env:VICTORY_CARD_AWAKE          = "0"
+    $env:VICTORY_D3D12_BACKGROUND    = "0"
+    $env:VICTORY_LATE_WAIT           = "2"
+    $env:VICTORY_SCRATCH_SPARE_MB    = "128"
+    $env:VICTORY_PORT_CONSTANTS      = "1"
+    $env:VICTORY_MASKED_PATCH        = "1"
+    $env:VICTORY_MESH_LAUNCH         = "1"
+    $env:VICTORY_SHADER_FAST_BITS    = "24"
+    $env:VICTORY_SEGMENTS_ACROSS     = "1"
+    $env:VICTORY_BVH_NO_HIT          = "1"
+    $env:VICTORY_MERGE_RUNS          = "4096"
     $env:VICTORY_AMBIENT             = "constant:0.8"
     $env:VICTORY_AMBIENT_AIR         = "1.5"
     $env:VICTORY_TEXTURE_GUARD       = "0"
+    $env:VICTORY_BAKE_SOURCES        = "full"
+    $env:VICTORY_BAKE_TEXTURES_MS    = "4000"
+    $env:VICTORY_EARLY_TEXTURES_MS   = "30"
     $env:VICTORY_TEXTURE_BACK        = "1"
-    $env:VICTORY_THIN                = "0"
-    $env:VICTORY_UPLOAD_AHEAD        = "0"
-    $env:VICTORY_TEXTURE_NO_WAIT     = "1"
-    $env:VICTORY_RELAY               = "2"
-    $env:VICTORY_RELAY_COPY          = "1"
-    $env:VICTORY_WIDE_BACK           = "1"
     $env:VICTORY_CARD_BUFFERS_MIN_MB = "1"
-    $env:VICTORY_CARD_STEPS          = "2"
-    $env:VICTORY_CARD_REHASH_RUNS    = "1"
-    $env:VICTORY_INDIRECT_WINDOW     = "1"
-    $env:VICTORY_INDIRECT_BATCH      = "2"
+    $env:VICTORY_CARD_FETCH_INFLIGHT = "1"
+    $env:VICTORY_QUEUE2              = "3"
+    $env:VICTORY_QUEUE2_LANDING_MB   = "32"
+    $env:VICTORY_WIDE_BACK           = "1"
+    $env:VICTORY_WIDE_MERGE          = "1"
+    $env:VICTORY_BACK_OWN_VIEW       = "1"
+    $env:VICTORY_DIRTY_4K            = "1"
+    $env:VICTORY_GATHER_SEGMENTS     = "1"
+    $env:VICTORY_VIEWS_REMADE_QUIET  = "1"
+    $env:VICTORY_TEXTURE_CATCHUP     = "1"
+    $env:VICTORY_REUPLOAD_WHEN_FULL  = "1"
+    $env:VICTORY_HEAP_RECHECK        = "1"
+    $env:VICTORY_HEAP_RECHECK_EVERY  = "60"
+    $env:VICTORY_HEAP_WORKER         = "1"
+    $env:VICTORY_REAPER              = "1"
+    $env:VICTORY_RETIRE_LEAN         = "1"
+    $env:VICTORY_HEAP_LOCKS          = "1"
+    $env:VICTORY_TABLE_STAGES        = "1"
+    $env:VICTORY_PARALLEL_REFRESH    = "1"
+    $env:VICTORY_WIDE_REFRESH        = "1"
+    $env:VICTORY_LIGHT_REFRESH       = "1"
+    $env:VICTORY_SETTLE_ROOM         = "1"
+    $env:VICTORY_RELAY               = "2"
+    $env:VICTORY_HEAP_PASS_MARKED    = "1"
+    $env:VICTORY_LOOKUP_CACHE        = "1"
+    $env:VICTORY_LIST_REUSE          = "1"
+    $env:VICTORY_CARD_HASH_LEN       = "1"
+    $env:VICTORY_CARD_HASH_WIDE      = "1"
+    $env:VICTORY_CARD_SYNC_BATCH     = "1"
     $env:VICTORY_JOIN_COPIES         = "1"
-    $env:VICTORY_MAP_THREADS         = "1"
-    $env:VICTORY_TITLE_PRIORITIES    = "0"
     $env:VICTORY_FAST_CORES          = "1"
 }
 
@@ -107,10 +127,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_LOW_MEM                  = "1"
     $env:VICTORY_CARD_BUFFERS_MB          = "448"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
-    $env:VICTORY_WINDOW_BUDGET_MB         = "1024"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "512"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "82"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "96"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "150"
+    $env:VICTORY_STAGING_POOL_MB          = "64"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-SeriesXCoreFlags
     $env:VICTORY_OUTPUT                   = "1280x720"
@@ -122,10 +145,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_CARD_BUFFERS_MB          = "448"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
-    $env:VICTORY_WINDOW_BUDGET_MB         = "1536"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1800"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "88"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "192"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "200"
+    $env:VICTORY_STAGING_POOL_MB          = "96"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "96"
     if ($EffectiveProfile -eq "diag") {
         $env:VICTORY_CARD_ACCOUNTING = "1"
     }
@@ -138,10 +164,13 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_TILES_SMALL_WHEN_FULL_MB = "64"
     $env:VICTORY_CARD_BUFFERS_MB          = "320"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
-    $env:VICTORY_WINDOW_BUDGET_MB         = "1280"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "1024"
     $env:VICTORY_TEXTURE_BUDGET_MB        = "1200"
     $env:VICTORY_TEXTURE_ROOM_PERCENT     = "85"
+    $env:VICTORY_TEXTURE_STAGE_MB         = "128"
+    $env:VICTORY_TEXTURE_STAGE_MS         = "150"
+    $env:VICTORY_STAGING_POOL_MB          = "64"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
 } elseif ($DisplayMode) {
     $env:VICTORY_DISPLAY_MODE = $DisplayMode
 }
@@ -166,7 +195,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI Launcher v5.1 NVIDIA-HARDENED (PORTS 1/2/6/7 + 1-WORKER + LIB_LOCK + 25ms WAIT) - Start: $nowStr")
+$banner.Add(" PotatoVI v6.0 DEFINITIVE NVIDIA (fxceless 1f5d17a + DENY 1000 RT-CRASH + MASKED_PATCH + PORT1) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

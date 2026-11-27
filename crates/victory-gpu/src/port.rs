@@ -326,7 +326,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe_1c80_0000, 0x1000));
+        assert!(!low(0xe1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 
@@ -337,7 +337,6 @@ mod tests {
     /// buffer in the stretch is placed in the same region.
     #[test]
     fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
-        let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
         if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
             return;
