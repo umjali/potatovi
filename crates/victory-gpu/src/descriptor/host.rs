@@ -1450,7 +1450,24 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        // NVIDIA caps shader-visible CBV/SRV/UAV heaps at 1,000,000 views;
+        // 2^18 dynamic slots can run out and cause dropped draws / 0x887A0007.
+        // Honor `VICTORY_DYNAMIC_SLOTS` up to half the heap (`null / 2`).
+        static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        return *CAPPED.get_or_init(|| {
+            let asked = std::env::var("VICTORY_DYNAMIC_SLOTS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC));
+            if slots != DYNAMIC {
+                tracing::info!(
+                    slots,
+                    title_in_place = null.saturating_sub(slots),
+                    "NVIDIA dynamic descriptor slots on capped view heap (VICTORY_DYNAMIC_SLOTS)"
+                );
+            }
+            slots
+        });
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }

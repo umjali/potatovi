@@ -1225,7 +1225,7 @@ mod host {
                     down.push(vk);
                 }
             }
-            if focused() {
+            if focused() && !victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)

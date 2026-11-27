@@ -161,18 +161,32 @@ const WARMUP_MS: u64 = 500;
 /// Waiting per frame after the warm-up frames.
 const STEADY_MS: u64 = 8;
 
-/// Waiting allowed in title frame `frame`, over all threads;
-/// `VICTORY_PIPELINE_WAIT_MS` sets it for every frame.
-fn wait_budget(frame: u64) -> Duration {
-    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    let set = *BUDGET.get_or_init(|| {
+fn wait_budget_store() -> &'static AtomicU64 {
+    static BUDGET: OnceLock<AtomicU64> = OnceLock::new();
+    BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok());
         tracing::info!(?millis, "host pipeline wait budget per frame (none: {WARMUP_MS} ms, then {STEADY_MS} ms)");
-        millis.map(Duration::from_millis)
-    });
-    set.unwrap_or(Duration::from_millis(if frame < WARMUP_FRAMES { WARMUP_MS } else { STEADY_MS }))
+        AtomicU64::new(millis.unwrap_or(u64::MAX))
+    })
+}
+
+/// Waiting allowed in title frame `frame`, over all threads;
+/// `VICTORY_PIPELINE_WAIT_MS` sets it for every frame.
+fn wait_budget(frame: u64) -> Duration {
+    let raw = wait_budget_store().load(Ordering::Relaxed);
+    if raw == u64::MAX {
+        Duration::from_millis(if frame < WARMUP_FRAMES { WARMUP_MS } else { STEADY_MS })
+    } else {
+        Duration::from_millis(raw)
+    }
+}
+
+/// Live update from the F1 settings menu (`VICTORY_PIPELINE_WAIT_MS`).
+pub(crate) fn set_wait_budget_live(value: &str) {
+    let raw = value.trim().parse::<u64>().ok().unwrap_or(u64::MAX);
+    wait_budget_store().store(raw, Ordering::Relaxed);
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,

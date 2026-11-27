@@ -17,6 +17,9 @@
 
 #[cfg(windows)]
 mod ambient;
+
+/// True while the F1 in-game settings menu is open (suppresses keyboard input to the title).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod console;

@@ -34,6 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -92,9 +93,18 @@ fn parse(set: &str) -> Set {
     }
 }
 
+fn set_store() -> &'static Mutex<Set> {
+    static SET: OnceLock<Mutex<Set>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default())))
+}
+
 fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    *set_store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Live update from the F1 settings menu (`VICTORY_AMBIENT`).
+pub(crate) fn set_live(value: &str) {
+    *set_store().lock().unwrap_or_else(|e| e.into_inner()) = parse(value);
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -102,14 +112,25 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+fn air_store() -> &'static AtomicU32 {
+    static SET: OnceLock<AtomicU32> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        AtomicU32::new(v.to_bits())
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
-    })
+    f32::from_bits(air_store().load(Ordering::Relaxed))
+}
+
+/// Live update from the F1 settings menu (`VICTORY_AMBIENT_AIR`).
+pub(crate) fn set_air_live(value: &str) {
+    let v = value.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    air_store().store(v.to_bits(), Ordering::Relaxed);
 }
 
 /// Strength and radius of the creases' shade.
@@ -415,7 +436,7 @@ pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -473,7 +494,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if let Some(depth) = views.depth {
+            l.SetComputeRootDescriptorTable(1, depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());

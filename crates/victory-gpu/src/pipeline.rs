@@ -919,6 +919,12 @@ mod library;
 #[cfg(windows)]
 mod make;
 
+/// Live update of the per-frame pipeline wait budget from the F1 menu.
+#[cfg(windows)]
+pub(crate) fn set_wait_budget_live(value: &str) {
+    make::set_wait_budget_live(value);
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]

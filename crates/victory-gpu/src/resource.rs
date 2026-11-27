@@ -1767,14 +1767,27 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
+fn room_percent_store() -> &'static std::sync::atomic::AtomicU64 {
+    static PERCENT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    PERCENT.get_or_init(|| {
+        let initial = std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(90, |percent| percent.clamp(50, 97));
+        std::sync::atomic::AtomicU64::new(initial)
     })
+}
+
+#[cfg(windows)]
+fn room_percent() -> u64 {
+    room_percent_store().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Live update from the F1 settings menu (`VICTORY_TEXTURE_ROOM_PERCENT`).
+#[cfg(windows)]
+pub(crate) fn set_room_percent_live(value: &str) {
+    let pct = value.trim().parse::<u64>().ok().map_or(90, |p| p.clamp(50, 97));
+    room_percent_store().store(pct, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

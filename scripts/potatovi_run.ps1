@@ -1,18 +1,24 @@
 # ============================================================================
-# PotatoVI Launcher v8.0 (VI-BR-PORT NVIDIA 32-Lane Base + PotatoVI 6 GB VRAM / Offline)
-# Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
+# PotatoVI Unified Launcher v8.2 (Public Script)
+# - Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
+# - Supports in-game F1 settings menu (potatovi-settings.txt + live toggles).
 # ============================================================================
 param(
     [string]$Game = "",
-    [ValidateSet("low", "mid", "high", "visual", "baseline", "diag")]
-    [string]$Profile = "low",
-    [ValidateSet("series-x", "series-s")]
-    [string]$Console = "series-s",
+    [ValidateSet("", "low", "mid", "high", "visual", "baseline", "diag")]
+    [string]$Profile = "",
+    [ValidateSet("", "series-x", "series-s")]
+    [string]$Console = "",
     [string]$DisplayMode = "",
+    [int]$DelaySeconds = 0,
     [switch]$Hidden
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($DelaySeconds -gt 0) {
+    Start-Sleep -Seconds $DelaySeconds
+}
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExeDiag  = Join-Path $RepoRoot "target\diag\victory.exe"
@@ -20,7 +26,7 @@ $ExeRel   = Join-Path $RepoRoot "target\release\victory.exe"
 $Exe      = if (Test-Path $ExeDiag) { $ExeDiag } else { $ExeRel }
 
 if (-not (Test-Path $Exe)) {
-    Write-Error "Binary not found at $Exe. Build it first with: cargo build --release -p victory"
+    Write-Error "Binary not found at $Exe. Build it first with: cargo build --profile diag -p victory --features diagnostics"
     exit 1
 }
 
@@ -45,16 +51,54 @@ if (-not $Game -or -not (Test-Path $Game)) {
     exit 1
 }
 
-$EffectiveProfile = if ($Profile -eq "visual") { "mid" } else { $Profile }
+$LogDir       = if ($DataDir) { Split-Path -Parent $DataDir } else { $RepoRoot }
+$SettingsFile = Join-Path $LogDir "potatovi-settings.txt"
+$Log          = Join-Path $LogDir "potatovi-latest.log"
+
+$Saved = [ordered]@{}
+if (Test-Path $SettingsFile) {
+    foreach ($rawLine in Get-Content $SettingsFile) {
+        $line = $rawLine.Trim()
+        if (-not $line -or $line.StartsWith("#")) { continue }
+        $idx = $line.IndexOf("=")
+        if ($idx -gt 0) {
+            $k = $line.Substring(0, $idx).Trim()
+            $v = $line.Substring($idx + 1).Trim()
+            if ($k.StartsWith("VICTORY_")) { $Saved[$k] = $v }
+        }
+    }
+}
+
+$ResolvedProfile = if ($Profile) {
+    $Profile
+} elseif ($Saved.Contains("VICTORY_MENU_PRESET") -and $Saved["VICTORY_MENU_PRESET"]) {
+    $Saved["VICTORY_MENU_PRESET"]
+} else {
+    "low"
+}
+$EffectiveProfile = if ($ResolvedProfile -eq "visual") { "mid" } else { $ResolvedProfile }
+
+$EffectiveConsole = if ($Console) {
+    $Console
+} elseif ($Saved.Contains("VICTORY_MENU_CONSOLE") -and $Saved["VICTORY_MENU_CONSOLE"]) {
+    $Saved["VICTORY_MENU_CONSOLE"]
+} elseif ($EffectiveProfile -eq "high") {
+    "series-x"
+} else {
+    "series-s"
+}
 
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
 if ($DataDir)  { $env:VICTORY_DATA_DIR  = $DataDir }
-
-$env:VICTORY_NO_LOOPBACK = "1"
-$env:VICTORY_NO_WATCHDOG = "1"
-$env:VICTORY_PANEL       = "1"
+$env:VICTORY_MENU_FILE    = $SettingsFile
+$env:VICTORY_MENU_PLAY    = $PSCommandPath
+$env:VICTORY_MENU_PRESET  = $EffectiveProfile
+$env:VICTORY_MENU_CONSOLE = $EffectiveConsole
+$env:VICTORY_NO_WATCHDOG  = "1"
+$env:VICTORY_PANEL        = "1"
+$env:VICTORY_FPS_LINE     = "1"
 
 function Set-NvidiaCoreFlags {
     $env:VICTORY_D3D12_DRED               = "light"
@@ -63,6 +107,8 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
     $env:VICTORY_PIPELINE_WAIT_MS         = "500"
+    $env:VICTORY_DYNAMIC_SLOTS            = "524288"
+    $env:VICTORY_TEXBACK_ASYNC            = "1"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
     $env:VICTORY_CARD_COMPARE_JOIN        = "1"
@@ -115,8 +161,19 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_DISPLAY_MODE = $DisplayMode
 }
 
-$LogDir = if ($env:VICTORY_DATA_DIR) { Split-Path -Parent $env:VICTORY_DATA_DIR } else { $RepoRoot }
-$Log = Join-Path $LogDir "potatovi-latest.log"
+foreach ($k in $Saved.Keys) {
+    if ($k -in @("VICTORY_MENU_PRESET", "VICTORY_MENU_CONSOLE", "VICTORY_MENU_FILE", "VICTORY_MENU_PLAY", "VICTORY_NO_LOOPBACK")) {
+        continue
+    }
+    $v = $Saved[$k]
+    if ([string]::IsNullOrEmpty($v)) {
+        Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+    } else {
+        Set-Item "Env:$k" $v
+    }
+}
+
+$env:VICTORY_NO_LOOPBACK = "1"
 
 $exeItem = Get-Item $Exe
 $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -126,8 +183,8 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.1 (NO-RT-COMPILE FIX + DRED=light + Series S 720p->1080p + 512px 6GB Cap + Offline) - Start: $nowStr")
-$banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (RT_MISS=1)")
+$banner.Add(" PotatoVI v8.2 (NVIDIA D3D12 FIXES 538/646/DYN524K/TEXBACK + F1 MENU + Offline) - Start: $nowStr")
+$banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
 Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object {
@@ -140,7 +197,7 @@ $banner.Add("===================================================================
 if ($Hidden) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
-    $psi.Arguments = "/d /c `"`"$Exe`" run `"$Game`" --execute --console $Console >> `"$Log`" 2>&1`""
+    $psi.Arguments = "/d /c `"`"$Exe`" run `"$Game`" --execute --console $EffectiveConsole >> `"$Log`" 2>&1`""
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     [void][System.Diagnostics.Process]::Start($psi)
@@ -148,6 +205,6 @@ if ($Hidden) {
     foreach ($line in $banner) { Write-Host $line -ForegroundColor Cyan }
     $PSNativeCommandUseErrorActionPreference = $false
     $ErrorActionPreference = "Continue"
-    & $Exe run $Game --execute --console $Console 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $Log -Append
+    & $Exe run $Game --execute --console $EffectiveConsole 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $Log -Append
     Write-Host "Exited with $LASTEXITCODE" -ForegroundColor Yellow
 }
