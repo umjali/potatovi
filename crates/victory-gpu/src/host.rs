@@ -99,6 +99,16 @@ pub(crate) fn submissions_in_flight() -> u64 {
     STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed))
 }
 
+/// Monotonic count of GPU submissions started so far (for fencing ring slabs).
+pub(crate) fn started_submission() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// Monotonic count of GPU submissions known finished on the card.
+pub(crate) fn finished_submission() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the

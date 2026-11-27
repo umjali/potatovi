@@ -3903,16 +3903,19 @@ fn constant_view_size(size: u32) -> u32 {
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
-/// Rotating 32 MiB sub-allocated upload slab ring for unaligned constant buffer
-/// views (`gpu % 256 != 0`). Replaces per-CBV `CreateCommittedResource` (64 KiB
-/// WDDM Shared GPU Memory + ~70 us OS syscall per view) with 256-byte
-/// bump-pointer sub-allocation (~50 ns, zero kernel calls, 250x less RAM).
+/// Submission-fenced rotating sub-allocated upload slab ring for unaligned
+/// constant buffer views (`gpu % 256 != 0`). Replaces per-CBV
+/// `CreateCommittedResource` (64 KiB WDDM Shared GPU Memory + ~70 us OS syscall)
+/// with 256-byte bump-pointer sub-allocation (~50 ns, zero kernel calls, 250x
+/// less RAM). Slabs are ONLY recycled once `last_submission <= finished_submission()`
+/// so the GPU can never read overwritten CBV memory.
 struct CbvSlab {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
     cap: u64,
     cursor: u64,
+    last_submission: u64,
 }
 
 // SAFETY: D3D12 upload buffer mappings stay valid for the buffer's lifetime and
@@ -3928,7 +3931,7 @@ static CBV_RING: Mutex<Option<CbvRing>> = Mutex::new(None);
 
 fn alloc_aligned_cbv(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     const SLAB_BYTES: u64 = 8 << 20; // 8 MiB per slab
-    const SLAB_COUNT: usize = 4; // 32 MiB total ring across 4 slabs
+    const MAX_SLABS: usize = 16; // Up to 128 MiB if many flights overlap
     let bytes = bytes.next_multiple_of(256).max(256);
     if bytes > (1 << 20) {
         let (buffer, data) = host.upload_buffer(bytes)?;
@@ -3936,46 +3939,58 @@ fn alloc_aligned_cbv(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Reso
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         return Some((buffer, data, gpu));
     }
+    let started = crate::host::started_submission();
     let mut guard = CBV_RING.lock().unwrap_or_else(|e| e.into_inner());
     let ring = guard.get_or_insert_with(|| CbvRing {
-        slabs: Vec::with_capacity(SLAB_COUNT),
+        slabs: Vec::with_capacity(4),
         current: 0,
     });
-    if ring.slabs.is_empty() {
+    let make_slab = |idx: usize| -> Option<CbvSlab> {
         let (buffer, data) = host.upload_buffer(SLAB_BYTES)?;
-        crate::host::name(&buffer, || "unaligned CBV ring slab 0".to_owned());
+        crate::host::name(&buffer, || format!("unaligned CBV ring slab {idx}"));
         // SAFETY: live upload buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        ring.slabs.push(CbvSlab {
+        Some(CbvSlab {
             buffer,
             data: data as usize,
             gpu,
             cap: SLAB_BYTES,
             cursor: 0,
-        });
+            last_submission: 0,
+        })
+    };
+    if ring.slabs.is_empty() {
+        ring.slabs.push(make_slab(0)?);
     }
     if ring.slabs[ring.current].cursor + bytes > ring.slabs[ring.current].cap {
-        let next = (ring.current + 1) % SLAB_COUNT;
-        if next >= ring.slabs.len() {
-            let (buffer, data) = host.upload_buffer(SLAB_BYTES)?;
-            crate::host::name(&buffer, || format!("unaligned CBV ring slab {next}"));
+        let finished = crate::host::finished_submission();
+        // Prefer an existing slab whose last submission has completely finished on the GPU.
+        if let Some(reusable) = ring
+            .slabs
+            .iter()
+            .enumerate()
+            .position(|(i, s)| i != ring.current && s.last_submission <= finished)
+        {
+            ring.slabs[reusable].cursor = 0;
+            ring.current = reusable;
+        } else if ring.slabs.len() < MAX_SLABS {
+            let idx = ring.slabs.len();
+            ring.slabs.push(make_slab(idx)?);
+            ring.current = idx;
+        } else {
+            // All 16 slabs are still in flight: fall back cleanly to an isolated upload buffer
+            // so we NEVER overwrite live GPU CBV data.
+            drop(guard);
+            let (buffer, data) = host.upload_buffer(bytes)?;
             // SAFETY: live upload buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            ring.slabs.push(CbvSlab {
-                buffer,
-                data: data as usize,
-                gpu,
-                cap: SLAB_BYTES,
-                cursor: 0,
-            });
-        } else {
-            ring.slabs[next].cursor = 0;
+            return Some((buffer, data, gpu));
         }
-        ring.current = next;
     }
     let slab = &mut ring.slabs[ring.current];
     let off = slab.cursor;
     slab.cursor += bytes;
+    slab.last_submission = slab.last_submission.max(started + 1);
     let ptr = (slab.data + off as usize) as *mut u8;
     let gpu = slab.gpu + off;
     Some((slab.buffer.clone(), ptr, gpu))
