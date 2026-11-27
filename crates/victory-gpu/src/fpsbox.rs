@@ -58,6 +58,18 @@ fn mode() -> Mode {
     })
 }
 
+/// Optional glyph pixel multiplier (`VICTORY_FPS_SCALE=1..=12`) to keep the
+/// overlay compact regardless of output resolution.
+fn scale_override() -> Option<u32> {
+    static SCALE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("VICTORY_FPS_SCALE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| (1..=12).contains(v))
+    })
+}
+
 /// The frame rate just measured.
 pub(crate) fn set(fps: f64) {
     if fps.is_finite() && fps >= 0.0 {
@@ -276,8 +288,8 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
         return;
     };
     // About a fortieth of the frame's height a glyph: 6 dots a pixel at
-    // 2160 lines, 3 at 1080.
-    let scale = (height / 360).clamp(2, 12);
+    // 2160 lines, 3 at 1080 — unless `VICTORY_FPS_SCALE` overrides it.
+    let scale = scale_override().unwrap_or_else(|| (height / 360).clamp(2, 12));
     let stats = (mode == Mode::All).then(|| {
         crate::stats::start();
         crate::stats::now()

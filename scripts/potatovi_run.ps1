@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v7.0-Phase3 SPLIT-MEMORY (Indirect Low-DD + 0.35x LOW + INPLACE=640MB + CARD_METER=1)
+# PotatoVI Launcher v7.0-Phase3.1 SPLIT-MEMORY (1080p Crisp Compact UI + 252p/360p 3D + Indirect Low-DD)
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -125,9 +125,10 @@ function Set-SeriesXCoreFlags {
 
 if ($EffectiveProfile -eq "low") {
     Set-SeriesXCoreFlags
-    $env:VICTORY_OUTPUT                   = "1280x720"
-    $env:VICTORY_RENDER_SCALE             = "0.35"
-    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
+    $env:VICTORY_OUTPUT                   = "1920x1080"
+    $env:VICTORY_RENDER_SCALE             = "0.2334"
+    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
+    $env:VICTORY_FPS_SCALE                = "2"
     $env:VICTORY_VSYNC                    = "0"
     $env:VICTORY_LOW_DRAW_DISTANCE        = "1"
     $env:VICTORY_MAX_TEX_DIM              = "128"
@@ -147,9 +148,10 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "48"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-SeriesXCoreFlags
-    $env:VICTORY_OUTPUT                   = "1280x720"
-    $env:VICTORY_RENDER_SCALE             = "0.5"
-    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
+    $env:VICTORY_OUTPUT                   = "1920x1080"
+    $env:VICTORY_RENDER_SCALE             = "0.3334"
+    $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
+    $env:VICTORY_FPS_SCALE                = "2"
     $env:VICTORY_VSYNC                    = "0"
     $env:VICTORY_LOW_DRAW_DISTANCE        = "1"
     $env:VICTORY_MAX_TEX_DIM              = "256"
@@ -209,7 +211,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v7.0-Phase3 SPLIT-MEMORY (Indirect Low-DD + 0.35x LOW + INPLACE=640MB + CARD_METER=1 + Fenced CbvRing) - Start: $nowStr")
+$banner.Add(" PotatoVI v7.0-Phase3.1 SPLIT-MEMORY (1080p Compact UI + 252p/360p 3D + Indirect Low-DD + INPLACE=640MB) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
