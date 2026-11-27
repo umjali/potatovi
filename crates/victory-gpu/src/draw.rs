@@ -3505,6 +3505,40 @@ impl State {
         list.segments_dispatched();
     }
 
+/// Opt-in low draw-distance culling filter (`VICTORY_LOW_DRAW_DISTANCE=1`):
+/// skips BOTH direct and indirect (`ExecuteIndirect`) compute culling
+/// dispatches for distant horizon super-LODs (`slod`), distant tree billboards
+/// (`tree_imposter`), and distant grass scatter (`grass`), while keeping all
+/// near/mid world geometry, props, trees, meshlet args, and Hi-Z depth-pyramid
+/// occlusion culling 100% intact.
+fn low_draw_distance_skipped(p: &HostPipeline) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
+    }) {
+        return false;
+    }
+    let hit = p.stages.iter().any(|s| {
+        matches!(
+            s.shader.hash.as_str(),
+            "1c4b3c0547e3e6fa" // slod (distant horizon super-LOD)
+                | "89d08e561897d4e5" // tree_imposter (distant tree billboards)
+                | "9209777e8face9dd" // grass (foliage scatter)
+        )
+    });
+    if hit {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n == 100 || n % 2000 == 0 {
+            tracing::info!(
+                skipped = n,
+                "VICTORY_LOW_DRAW_DISTANCE=1: skipped distant culling dispatches (slod/tree_imposter/grass)"
+            );
+        }
+    }
+    hit
+}
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.dispatch_x(list, x, y, z, 0);
@@ -3558,24 +3592,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        // Opt-in low draw-distance mode (`VICTORY_LOW_DRAW_DISTANCE=1`): skips
-        // distant horizon SLOD, distant tree-imposter, and grass scatter culling
-        // dispatches while keeping all near/mid world geometry, props, trees,
-        // meshlet args, and Hi-Z depth-pyramid occlusion culling intact.
-        {
-            static LOW_DD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *LOW_DD.get_or_init(|| {
-                std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
-            }) && p.stages.iter().any(|s| {
-                matches!(
-                    s.shader.hash.as_str(),
-                    "1c4b3c0547e3e6fa" // slod (distant horizon super-LOD)
-                        | "89d08e561897d4e5" // tree_imposter (distant tree billboards)
-                        | "9209777e8face9dd" // grass (foliage scatter)
-                )
-            }) {
-                return;
-            }
+        if Self::low_draw_distance_skipped(p) {
+            return;
         }
         // Counts of threads: the groups that hold them, and the counts the
         // program needs where the last group is cut (fork pull request #646:
@@ -4739,6 +4757,9 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH && Self::low_draw_distance_skipped(p) {
+            return true;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {

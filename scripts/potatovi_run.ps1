@@ -1,5 +1,5 @@
 ﻿# ============================================================================
-# PotatoVI Launcher v7.0-Phase2 SPLIT-MEMORY (Fenced CbvRing + 10x FastTexHash + GUARD=1 + INPLACE=384MB)
+# PotatoVI Launcher v7.0-Phase3 SPLIT-MEMORY (Indirect Low-DD + 0.35x LOW + INPLACE=640MB + CARD_METER=1)
 # Reads game_dir / cache_dir / data_dir from victory.toml in the repo root.
 # ============================================================================
 param(
@@ -87,7 +87,8 @@ function Set-SeriesXCoreFlags {
     $env:VICTORY_EARLY_TEXTURES_MS   = "30"
     $env:VICTORY_TEXTURE_BACK        = "1"
     $env:VICTORY_INPLACE             = "1"
-    $env:VICTORY_INPLACE_MB          = "384"
+    $env:VICTORY_INPLACE_MB          = "640"
+    $env:VICTORY_CARD_METER          = "1"
     $env:VICTORY_CARD_BUFFERS_MIN_MB = "1"
     $env:VICTORY_CARD_FETCH_INFLIGHT = "1"
     $env:VICTORY_CARD_REHASH_RUNS    = "1"
@@ -125,7 +126,7 @@ function Set-SeriesXCoreFlags {
 if ($EffectiveProfile -eq "low") {
     Set-SeriesXCoreFlags
     $env:VICTORY_OUTPUT                   = "1280x720"
-    $env:VICTORY_RENDER_SCALE             = "0.5"
+    $env:VICTORY_RENDER_SCALE             = "0.35"
     $env:VICTORY_DISPLAY_MODE             = if ($DisplayMode) { $DisplayMode } else { "1280x720" }
     $env:VICTORY_VSYNC                    = "0"
     $env:VICTORY_LOW_DRAW_DISTANCE        = "1"
@@ -208,7 +209,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v7.0-Phase2 SPLIT-MEMORY (Fenced CbvRing + 10x FastTexHash + GUARD=1 + INPLACE=384MB + MIN_MB=1) - Start: $nowStr")
+$banner.Add(" PotatoVI v7.0-Phase3 SPLIT-MEMORY (Indirect Low-DD + 0.35x LOW + INPLACE=640MB + CARD_METER=1 + Fenced CbvRing) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (0)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
