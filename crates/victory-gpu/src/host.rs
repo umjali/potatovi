@@ -1879,19 +1879,39 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+/// Maximum bytes of spare scratch chunks kept in [`SPARE`]: honors
+/// `VICTORY_SCRATCH_SPARE_MB` even when `VICTORY_KEEP_FREED=1` so 16 GB PCs
+/// keep freed safety without hoarding 1 GiB of idle scratch.
+fn scratch_spare_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            mb << 20
+        } else if keep_freed() {
+            SPARE_KEPT
+        } else {
+            SPARE_MOST
+        }
+    })
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list, or freed past [`scratch_spare_limit`]
+/// and without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let limit = scratch_spare_limit();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST })
+                spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
             };

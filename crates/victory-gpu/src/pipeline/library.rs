@@ -406,6 +406,10 @@ struct Library {
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    /// Pipeline compiles (`make`) share it; full library `Serialize` takes it
+    /// exclusively so NVIDIA never runs `CreatePipelineState` concurrently
+    /// with a 200+ MB `ID3D12PipelineLibrary::Serialize` (fixes 0x887A0007).
+    compiling: RwLock<()>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -504,6 +508,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     _blob: blob,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
+                    compiling: RwLock::new(()),
                 });
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
@@ -520,6 +525,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+        compiling: RwLock::new(()),
     })
 }
 
@@ -567,8 +573,10 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside `one_call()`, but tracked by `compiling` read lock so
+    // `Serialize` never overlaps live `CreatePipelineState` on NVIDIA.
     let pso = {
+        let _compiling = library.compiling.read().unwrap_or_else(|e| e.into_inner());
         let _call = call("make", name);
         create()?
     };
@@ -591,6 +599,15 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Whether periodic mid-run saves serialize the full `host-pipelines.bin` blob
+/// (`VICTORY_LIBRARY_SAVE_LIVE=0` skips mid-run 250 MB Serialize + mmap rename,
+/// still writing `early-pipelines.txt` / `slow-pipelines.txt` and saving the
+/// full library on exit / `warm`).
+fn save_live() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_LIVE").is_none_or(|v| v != "0"))
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
@@ -609,11 +626,16 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
+    let serialize_blob = now || save_live();
+    let bytes = if !serialize_blob {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        0
+    } else {
+        // Wait for any live `CreatePipelineState` compiles to finish before
+        // running `ID3D12PipelineLibrary::Serialize` on NVIDIA.
+        let _no_compiles = library.compiling.write().unwrap_or_else(|e| e.into_inner());
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());

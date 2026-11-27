@@ -103,16 +103,17 @@ $env:VICTORY_FPS_LINE     = "1"
 function Set-NvidiaCoreFlags {
     $env:VICTORY_D3D12_DRED               = "light"
     $env:VICTORY_LIBRARY_LOCK             = "1"
+    $env:VICTORY_LIBRARY_SAVE_LIVE        = "0"
     $env:VICTORY_PIPELINE_WORKERS         = "4"
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
     $env:VICTORY_PIPELINE_WAIT_MS         = "500"
     $env:VICTORY_DYNAMIC_SLOTS            = "262144"
     $env:VICTORY_TEXBACK_ASYNC            = "1"
-    $env:VICTORY_KEEP_FREED               = "0"
+    $env:VICTORY_KEEP_FREED               = "1"
     $env:VICTORY_WINDOW_KB                = "256"
     $env:VICTORY_WINDOW_TAILS             = "1"
-    $env:VICTORY_WINDOWS_BAR_MB           = "1024"
+    $env:VICTORY_WINDOWS_BAR_MB           = "512"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "128"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
@@ -125,8 +126,10 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_PORT_CONSTANTS           = "1"
     $env:VICTORY_SHOW_AFTER               = "1"
     $env:VICTORY_ASYNC_SUBMIT             = "0"
-    $env:VICTORY_AMBIENT                  = "constant:0.1"
-    $env:VICTORY_AMBIENT_AIR              = "0.8"
+    $env:VICTORY_AMBIENT                  = "0.8"
+    $env:VICTORY_AMBIENT_ONCE             = "1"
+    $env:VICTORY_AMBIENT_SPECULAR         = "1"
+    $env:VICTORY_AMBIENT_AIR              = "1.2"
     $env:VICTORY_PIPELINE_BOOK            = "1"
     $env:VICTORY_CARD_AWAKE               = "0"
     $env:VICTORY_TEXTURE_NO_WAIT          = "1"
@@ -142,7 +145,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_MEMORY_CARD_MB           = "640"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
-    $env:VICTORY_SCRATCH_SPARE_MB         = "64"
+    $env:VICTORY_SCRATCH_SPARE_MB         = "128"
 }
 
 if ($EffectiveProfile -eq "low") {
@@ -189,7 +192,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.3 (SHARED-MEM FIX: WINDOW_KB=256/TAILS/BAR1G/KEEP_FREED=0 + DRED-SYNC + F1 MENU) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.4 (NO-LIVE-SERIALIZE + KEEP_FREED=1/BAR512 + SPECULAR GLOW FIX + F1/' MENU) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

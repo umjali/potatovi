@@ -47,8 +47,9 @@ const ITEMS: &[Item] = &[
     // Live on-the-fly settings (take effect immediately on the next frame)
     Item { var: "VICTORY_PANEL", label: "F3 HUD PANEL", values: ON_OFF, live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS TOP LINE", values: ON_OFF, live: true },
-    Item { var: "VICTORY_AMBIENT", label: "AMBIENT LIGHT", values: &[("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("0.5", "EST 0.5"), ("0.8", "EST 0.8"), ("1", "EST 1.0"), ("", "OFF")], live: true },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "AMBIENT FOG CAP", values: &[("0.8", "0.8"), ("1.2", "1.2"), ("1.5", "1.5"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT", label: "AMBIENT LIGHT", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "SPECULAR GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "AMBIENT FOG CAP", values: &[("1.2", "1.2"), ("0.8", "0.8"), ("1.5", "1.5"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEX VRAM CAP PCT", values: &[("88", "88%"), ("85", "85%"), ("80", "80%"), ("90", "90%"), ("94", "94%")], live: true },
     Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER WAIT MS", values: &[("500", "500"), ("250", "250"), ("100", "100"), ("0", "0")], live: true },
     Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEXBACK", values: ON_OFF, live: true },
@@ -59,7 +60,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEXTURE DIM", values: &[("512", "512PX"), ("256", "256PX"), ("1024", "1024PX"), ("", "FULL (NATIVE)")], live: false },
     Item { var: "VICTORY_LOD_BIAS", label: "MIP LOD BIAS", values: &[("", "0 (DEFAULT)"), ("1.0", "1.0"), ("2.0", "2.0"), ("3.0", "3.0")], live: false },
     Item { var: "VICTORY_DYNAMIC_SLOTS", label: "NVIDIA DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
-    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR WINDOWS MB", values: &[("1024", "1024 MB"), ("512", "512 MB"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR WINDOWS MB", values: &[("512", "512 MB"), ("1024", "1024 MB"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_WINDOW_KB", label: "WINDOW GRID KB", values: &[("256", "256 KB"), ("512", "512 KB"), ("1024", "1024 KB"), ("4096", "4096 KB")], live: false },
     Item { var: "VICTORY_LOW_DRAW_DISTANCE", label: "LOW DRAW DISTANCE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MB", label: "CARD BUFFERS MB", values: &[("640", "640 MB"), ("512", "512 MB"), ("768", "768 MB"), ("1024", "1024 MB")], live: false },
@@ -338,7 +339,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.3 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V8.4 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];
@@ -405,6 +406,7 @@ impl Menu {
             }
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_AMBIENT" => crate::ambient::set_live(value),
+            "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_specular_live(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
             "VICTORY_TEXTURE_ROOM_PERCENT" => crate::resource::set_room_percent_live(value),
             "VICTORY_PIPELINE_WAIT_MS" => crate::pipeline::set_wait_budget_live(value),
