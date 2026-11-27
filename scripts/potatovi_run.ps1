@@ -55,12 +55,11 @@ $env:VICTORY_NO_WATCHDOG = "1"
 $env:VICTORY_PANEL       = "1"
 
 function Set-NvidiaCoreFlags {
-    $env:VICTORY_LATE_WAIT                = "2"
     $env:VICTORY_LIBRARY_LOCK             = "1"
     $env:VICTORY_PIPELINE_WORKERS         = "4"
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
-    $env:VICTORY_PIPELINE_WAIT_MS         = "250"
+    $env:VICTORY_PIPELINE_WAIT_MS         = "500"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
     $env:VICTORY_CARD_COMPARE_JOIN        = "1"
@@ -95,18 +94,12 @@ function Set-NvidiaCoreFlags {
 if ($EffectiveProfile -eq "low") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
-    $env:VICTORY_RENDER_SCALE         = "0.35"
-    $env:VICTORY_LOW_DRAW_DISTANCE    = "1"
-    $env:VICTORY_MAX_TEX_DIM          = "256"
-    $env:VICTORY_LOD_BIAS             = "1.5"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
     $env:VICTORY_TEXTURE_ROOM_PERCENT = "88"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
     $env:VICTORY_RENDER_SCALE         = "0.5"
-    $env:VICTORY_MAX_TEX_DIM          = "512"
-    $env:VICTORY_LOD_BIAS             = "0.5"
     $env:VICTORY_CARD_BUFFERS_MIN_KB  = "128"
     $env:VICTORY_TEXTURE_ROOM_PERCENT = "90"
 } elseif ($EffectiveProfile -eq "high") {
@@ -129,7 +122,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.0.1 NVIDIA-Hardened (VI-BR-PORT + LATE_WAIT=2 + LIBRARY_LOCK=1 + 4W + 250ms Wait + 6GB/Offline) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.0.2 (Pure VI-BR-PORT Series S 720p->1080p + LIBRARY_LOCK=1 + 4W + 500ms Wait + 6GB/Offline) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $Console | RTX: OFF (RT_MISS=1)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")
