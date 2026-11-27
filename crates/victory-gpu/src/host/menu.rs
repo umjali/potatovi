@@ -49,7 +49,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS TOP LINE", values: ON_OFF, live: true },
     Item { var: "VICTORY_AMBIENT", label: "AMBIENT LIGHT", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "SPECULAR GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "AMBIENT FOG CAP", values: &[("1.2", "1.2"), ("0.8", "0.8"), ("1.5", "1.5"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "AMBIENT FOG CAP", values: &[("0.8", "0.8"), ("1.2", "1.2"), ("1.5", "1.5"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEX VRAM CAP PCT", values: &[("88", "88%"), ("85", "85%"), ("80", "80%"), ("90", "90%"), ("94", "94%")], live: true },
     Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER WAIT MS", values: &[("500", "500"), ("250", "250"), ("100", "100"), ("0", "0")], live: true },
     Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEXBACK", values: ON_OFF, live: true },

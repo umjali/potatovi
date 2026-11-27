@@ -129,7 +129,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_AMBIENT                  = "0.8"
     $env:VICTORY_AMBIENT_ONCE             = "1"
     $env:VICTORY_AMBIENT_SPECULAR         = "1"
-    $env:VICTORY_AMBIENT_AIR              = "1.2"
+    $env:VICTORY_AMBIENT_AIR              = "0.8"
     $env:VICTORY_PIPELINE_BOOK            = "1"
     $env:VICTORY_CARD_AWAKE               = "0"
     $env:VICTORY_TEXTURE_NO_WAIT          = "1"
