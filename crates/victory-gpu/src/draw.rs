@@ -3429,17 +3429,26 @@ impl State {
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
+        let mut last_check: Option<(u8, u64, Option<&'static crate::descriptor::Heap>)> = None;
         for u in used.iter().filter(tables) {
             if fresh.contains(&u.slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let (table, heap) = match last_check {
+                Some((s, t, h)) if s == u.slot => (t, h),
+                _ => {
+                    let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                        continue;
+                    };
+                    let heap = self.heap_of(table);
+                    last_check = Some((u.slot, table, heap));
+                    (table, heap)
+                }
+            };
+            let Some(heap) = heap else {
                 continue;
             };
             let end = table + u64::from(u.table_offset_dwords) * 4;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
             let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
                 continue;
             };
@@ -3473,31 +3482,31 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
-                .iter()
-                .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            let mut selected: Few<u32, 16> = Few::default();
+            for index in indexed.iter().filter(|index| index.table_slot == slot) {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                if !selected.contains(&k) {
+                    selected.push(k);
+                }
+            }
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
             // first; review on #927).
-            selected.extend(
-                half.iter()
-                    .filter(|&&(s, _)| s == slot)
-                    .map(|&(_, at)| at / 8),
-            );
+            for &(_, at) in half.iter().filter(|&&(s, _)| s == slot) {
+                let k = at / 8;
+                if !selected.contains(&k) {
+                    selected.push(k);
+                }
+            }
             selected.sort_unstable();
-            selected.dedup();
             let n = entries()
                 .map(|u| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
@@ -3512,15 +3521,24 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            let has_half = half.iter().any(|&(s, _)| s == slot);
             let key = {
                 let mut h = RecordHash::default();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                    // (Another table than the same slots made for a shader
-                    // that reads them in the title's formats.)
-                    h.add([u32::from(half.contains(&(slot, k * 8))), 0, 0]);
+                if has_half {
+                    for k in 0..n {
+                        let at = table + u64::from(k) * 32;
+                        // SAFETY: a descriptor slot in title memory.
+                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                        // (Another table than the same slots made for a shader
+                        // that reads them in the title's formats.)
+                        h.add([u32::from(half.contains(&(slot, k * 8))), 0, 0]);
+                    }
+                } else {
+                    for k in 0..n {
+                        let at = table + u64::from(k) * 32;
+                        // SAFETY: a descriptor slot in title memory.
+                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    }
                 }
                 (table, n, h.0)
             };
@@ -3549,7 +3567,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if entries().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
@@ -3586,6 +3604,22 @@ impl State {
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            // Pre-index the shader's table entries in an O(1) stack map for the
+            // first 64 slots (avoids O(n * entries) linear scans per draw).
+            let mut slot_kind: [Option<ResourceType>; 64] = [None; 64];
+            for u in entries() {
+                let k = (u.table_offset_dwords / 8) as usize;
+                if k < slot_kind.len() && slot_kind[k].is_none() {
+                    slot_kind[k] = Some(u.kind);
+                }
+            }
+            let entry_kind = |k: u32| -> Option<ResourceType> {
+                if (k as usize) < slot_kind.len() {
+                    slot_kind[k as usize]
+                } else {
+                    entries().find(|u| u.table_offset_dwords / 8 == k).map(|u| u.kind)
+                }
+            };
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3593,7 +3627,7 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || entries().any(|u| u.table_offset_dwords / 8 == k)) {
+                for k in (0..n).filter(|&k| n <= 64 || entry_kind(k).is_some()) {
                     host.slot_tabled(title + k);
                 }
             }
@@ -3607,15 +3641,14 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let direct_kind = entry_kind(k);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = entries()
-                        .find(|u| u.table_offset_dwords / 8 == k)
-                        .map(|u| u.kind)
+                    let kind = direct_kind
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
@@ -3649,7 +3682,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -3661,11 +3693,11 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        match halved(self, slot, k * 8) {
+                        match if has_half { halved(self, slot, k * 8) } else { None } {
                             Some(shown) => host.make_at(index, &shown),
                             None => host.make_at(index, &view),
                         }
-                        let kind = used.map(|u| u.kind).or_else(|| {
+                        let kind = direct_kind.or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
@@ -3687,7 +3719,7 @@ impl State {
                     }
                     None => {
                         host.make_null(index);
-                        if used.is_some() {
+                        if direct_kind.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
