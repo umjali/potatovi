@@ -11,7 +11,7 @@
 //! and applied on the next launch (or immediately via `SAVE AND RESTART NOW`).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -45,8 +45,8 @@ const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // LIVE settings (verified atomic/mutex setters: apply immediately on next frame)
+    #[cfg(feature = "diagnostics")]
     Item { var: "VICTORY_PANEL", label: "HUD DEBUG PANEL (F3)", values: ON_OFF, live: true },
-    Item { var: "VICTORY_FPS_LINE", label: "MINI FPS BAR", values: ON_OFF, live: true },
     Item { var: "VICTORY_AMBIENT", label: "INDIRECT LIGHT (GI)", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_AIR", label: "INDOOR FOG CAP (GI)", values: &[("1.5", "1.5 (NIGHT OK)"), ("0", "OFF"), ("1.2", "1.2"), ("0.8", "0.8 (TIGHT)")], live: true },
@@ -59,6 +59,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_DLSS", label: "NVIDIA DLSS (RTX)", values: ON_OFF, live: false },
     Item { var: "VICTORY_DLSS_MODE", label: "DLSS SCALE MODE", values: &[("ultraperformance", "360P TO 1080P"), ("performance", "540P TO 1080P"), ("balanced", "626P TO 1080P"), ("quality", "720P TO 1080P"), ("dlaa", "1080P DLAA")], live: false },
     Item { var: "VICTORY_RENDER_SCALE", label: "3D RENDER SCALE", values: &[("", "BY DLSS / AUTO"), ("0.5", "0.50 (540P)"), ("0.3334", "0.33 (360P)"), ("0.6667", "0.67 (720P)")], live: false },
+    Item { var: "VICTORY_STRIP_PASSES", label: "STRIP EXTRA PASSES", values: &[("mirror,shadows,vfx,puddle,trail,fx", "ON (FAST)"), ("mirror,vfx,puddle,trail,fx", "KEEP SHADOWS"), ("", "OFF (FULL)")], live: false },
     Item { var: "VICTORY_LOD_BIAS", label: "TEXTURE MIP BIAS", values: &[("1.0", "1.0 (SAFE)"), ("", "0 (NATIVE)"), ("2.0", "2.0 (LOW)"), ("3.0", "3.0 (POTATO)")], live: false },
     Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEX DIM (WARN)", values: &[("", "FULL (SAFE)"), ("1024", "1024PX"), ("512", "512PX"), ("256", "256PX")], live: false },
     Item { var: "VICTORY_DYNAMIC_SLOTS", label: "DESCRIPTOR DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
@@ -80,26 +81,6 @@ const ACTIONS: [&str; 4] = [
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
-}
-
-fn fps_line_on() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
-}
-
-fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
-        return None;
-    }
-    #[cfg(feature = "diagnostics")]
-    if super::panel::shown().load(Ordering::Relaxed) {
-        return None;
-    }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
-    }
-    Some(format!("POTATOVI  FPS: {fps:.1}  (F1 MENU)"))
 }
 
 fn index_of(item: &Item, value: &str) -> Option<usize> {
@@ -301,7 +282,6 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
-    painted: Option<String>,
     buffers: Option<Buffers>,
     failed: bool,
 }
@@ -314,7 +294,7 @@ impl Menu {
         }
         let values: Vec<String> = ITEMS.iter().map(|i| {
             let v = get(i.var);
-            if v.is_empty() && matches!(i.var, "VICTORY_TEXBACK_ASYNC" | "VICTORY_FPS_LINE" | "VICTORY_AUTO_WARM") {
+            if v.is_empty() && matches!(i.var, "VICTORY_TEXBACK_ASYNC" | "VICTORY_AUTO_WARM") {
                 "1".to_owned()
             } else if v.is_empty() && matches!(i.var, "VICTORY_PANEL" | "VICTORY_RT_MISS") {
                 "0".to_owned()
@@ -328,7 +308,6 @@ impl Menu {
             at: 0,
             note: String::new(),
             changed: true,
-            painted: None,
             buffers: None,
             failed: false,
         }
@@ -342,7 +321,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V9.0 DLSS MENU        F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V9.2 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];
@@ -407,7 +386,6 @@ impl Menu {
                 #[cfg(feature = "diagnostics")]
                 super::panel::shown().store(value != "0" && !value.is_empty(), Ordering::Relaxed);
             }
-            "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_AMBIENT" => crate::ambient::set_live(value),
             "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_specular_live(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
@@ -582,12 +560,7 @@ impl Menu {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if self.failed {
-            return;
-        }
-        let open = Self::open();
-        let line = if open { None } else { fps_line() };
-        if !open && line.is_none() {
+        if self.failed || !Self::open() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -599,29 +572,17 @@ impl Menu {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        if self.painted != line {
-            self.painted = line.clone();
-            self.changed = true;
-        }
-        let lines = if self.changed {
-            Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()]))
-        } else {
-            None
-        };
+        let lines = if self.changed { Some(self.lines()) } else { None };
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
             buffers.write(&lines);
         }
-        let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
-        };
-        let (x, y) = if line.is_some() {
-            (24u32.min(width.saturating_sub(1)), 12u32.min(height.saturating_sub(1)))
-        } else {
-            ((width.saturating_sub(w.min(width))) / 2, (height.saturating_sub(h.min(height))) / 2)
-        };
+        let (w, h) = size(scale);
+        let (x, y) = (
+            (width.saturating_sub(w.min(width))) / 2,
+            (height.saturating_sub(h.min(height))) / 2,
+        );
         let (w, h) = (w.min(width.saturating_sub(x)), h.min(height.saturating_sub(y)));
         let list = &list.list;
         // SAFETY: an open copy list and live resources; `part` lies inside both.
@@ -680,7 +641,6 @@ mod tests {
             at: 0,
             note: String::new(),
             changed: false,
-            painted: None,
             buffers: None,
             failed: false,
         };
@@ -704,7 +664,6 @@ mod tests {
             at: 0,
             note: String::new(),
             changed: false,
-            painted: None,
             buffers: None,
             failed: false,
         };
