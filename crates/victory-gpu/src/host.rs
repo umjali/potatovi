@@ -1291,6 +1291,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Set when a mid-list `pass_plane` runs inside `twin_use` so the next draw
+    /// or dispatch restores graphics state `record_plane_pass` clobbered.
+    plane_clobbered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -4205,6 +4208,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6411,6 +6415,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6571,18 +6576,30 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
-            u.late = true;
-            crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+        // When the depth texture's colour/plane twin was written earlier in
+        // this same list and the depth plane is now read or bound, run
+        // `pass_plane` immediately so this pass sees fresh depth instead of
+        // 1-frame-stale depth, and flag `plane_clobbered` so `State::bind`
+        // restores the graphics state `record_plane_pass` touches.
+        let flush_plane = copy && !colour && twin.plane.is_some();
+        if flush_plane && crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed) == 0 {
+            // SAFETY: a live host depth texture.
+            let d = unsafe { depth.texture.GetDesc() };
+            tracing::info!(
+                width = d.Width,
+                height = d.Height,
+                format = d.Format.0,
+                mips = d.MipLevels,
+                "first mid-list depth plane pass flushed before depth use (PLANES[2])"
+            );
         }
         drop(twins);
         if copy {
             self.twin_copy(&depth, &twin, colour);
+            if flush_plane {
+                self.pass_plane(&depth, &twin);
+                self.plane_clobbered.store(true, Ordering::Release);
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -6591,6 +6608,14 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// Returns true once if a mid-list `pass_plane` clobbered command-list
+    /// graphics state since the last restore.
+    #[inline]
+    pub(crate) fn take_plane_clobbered(&self) -> bool {
+        self.plane_clobbered.load(Ordering::Relaxed)
+            && self.plane_clobbered.swap(false, Ordering::AcqRel)
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`

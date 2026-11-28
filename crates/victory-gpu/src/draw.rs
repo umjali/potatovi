@@ -1380,6 +1380,11 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        if self.depth != 0 {
+            // Flush any pending depth-plane twin copy before `bind` sets host
+            // heaps/root/PSO so a mid-list `pass_plane` never clobbers them.
+            list.twin_use(self.depth as This, false, false);
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1457,6 +1462,30 @@ impl State {
     /// What draws and dispatches share: heaps, our root signature, the
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
+    /// Restores only the command-list state that a mid-list `pass_plane`
+    /// (`record_plane_pass`) clobbers: descriptor heaps, root signatures,
+    /// pipeline, topology, render targets, viewports and scissors.
+    fn restore_after_plane_pass(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.host_targets = None;
+        if self.targets_set {
+            let handles = std::mem::take(&mut self.target_handles);
+            self.set_targets(list, &handles, self.depth_handle);
+        }
+        if !self.viewports.is_empty() {
+            crate::draw::viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            let rects = std::mem::take(&mut self.scissors);
+            self.set_scissors(list, &rects);
+        }
+    }
+
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
@@ -1475,52 +1504,19 @@ impl State {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
         }
-        // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
-        }
         // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
+        // draw's shaders read (`readable`). Prepare tables first so any
+        // mid-list `pass_plane` flush completes BEFORE binding host heaps,
+        // root signatures, pipeline state, and root arguments.
         let tested = if !compute && self.depth_state == DEPTH_READ {
             self.depth
         } else {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            }
-            self.host_roots[usize::from(compute)] = root;
-        }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
-        }
-        for stage in &p.stages {
+        let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
+        let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
+        for (idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -1542,6 +1538,59 @@ impl State {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
+            if let Some(slot) = stage_tables_inline.get_mut(idx) {
+                *slot = Some(made);
+            } else {
+                stage_tables_overflow.push(made);
+            }
+        }
+        if list.take_plane_clobbered() {
+            self.restore_after_plane_pass(list);
+        }
+        // Heaps first: a root signature with directly indexed heaps must be
+        // set after them.
+        if self.host_heaps != self.heaps {
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                .map(|h| Some(h.heap.clone()))
+                .collect();
+            heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { l.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+        let root = p.root.as_raw() as usize;
+        if self.host_roots[usize::from(compute)] != root {
+            // SAFETY: an open list and a live root signature.
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(&p.root);
+                } else {
+                    l.SetGraphicsRootSignature(&p.root);
+                }
+            }
+            self.host_roots[usize::from(compute)] = root;
+        }
+        // By host object: a title pipeline released and another made at its
+        // address is another host pipeline (the list keeps the old one).
+        if self.host_pipeline != p.pso.as_raw() as usize {
+            // SAFETY: an open list and a live pipeline.
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.host_pipeline = p.pso.as_raw() as usize;
+            // The title may release the pipeline before it submits the list.
+            list.bind_pipeline(&p.name, &p.pso, &p.root);
+        }
+        for (idx, stage) in p.stages.iter().enumerate() {
+            let made = if idx < stage_tables_inline.len() {
+                stage_tables_inline[idx].as_ref().unwrap()
+            } else {
+                &stage_tables_overflow[idx - stage_tables_inline.len()]
+            };
+            let t = stage.translated();
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())

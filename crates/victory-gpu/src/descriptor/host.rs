@@ -323,7 +323,12 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                // RGB = 0x80 (~0.502 neutral midpoint), A = 0x7F (~0.498 < 0.5)
+                // so alpha-cutout foliage/leaf/decal cards cleanly discard
+                // while streaming instead of flashing solid grey quads.
+                for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[0x80, 0x80, 0x80, 0x7F]);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -593,12 +598,22 @@ impl Spans {
             return Vec::new();
         }
         let rule = self.rule;
-        // The spans the view cannot be there with.
+        // The spans the view cannot be there with. Under `Rule::Start`, two
+        // textures only clash if their byte ranges actually overlap AND one
+        // starts inside the other's head block (`min(HEAD, len)`): small
+        // packed textures (`256B_*` / `LINEAR`) placed adjacent (`old_end <= start`)
+        // must never evict each other.
+        let new_head = HEAD.min(end - start);
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
                 .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
+                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(new_head))
+                .filter(|&(&at, &(old_end, _))| {
+                    at < end
+                        && start < old_end
+                        && (at >= start || start < at.saturating_add(HEAD.min(old_end - at)))
+                })
+                .map(|(&at, _)| at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
@@ -2280,6 +2295,7 @@ impl HostHeap {
             ready
         };
         let mut flipped = 0;
+        let mut requeue: Vec<u32> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -2297,7 +2313,7 @@ impl HostHeap {
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             };
-            // Its memory went meanwhile: the texture pass finds that.
+            // Its memory went meanwhile: re-queue so the texture pass picks it up once mapped again.
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
             {
@@ -2305,6 +2321,7 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    requeue.push(f.index);
                     continue;
                 }
             }
@@ -2337,6 +2354,17 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else {
+                // `make()` returned `None` (e.g., host copy evicted before flip ran):
+                // re-queue immediately instead of stranding the slot on `neutral` / `NULL`.
+                requeue.push(f.index);
+            }
+        }
+        if !requeue.is_empty() {
+            let frame = crate::frame::current();
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in requeue {
+                textures.changed(slot, frame, frame + 1);
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
@@ -3814,7 +3842,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -3938,7 +3966,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6052,6 +6080,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -6064,6 +6093,21 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// `(start, end)` CPU handle range of this thread's non-shader-visible `ListViews` heap,
+    /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
+    /// instead of zeroing them to `null_buffer_view`.
+    static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
+/// (`staged(false, 1)` or `ListViews`), where `move_raw` may safely patch the descriptor.
+#[inline]
+fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+    start != 0 && at.ptr >= start && at.ptr < end
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
