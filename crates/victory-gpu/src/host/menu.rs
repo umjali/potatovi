@@ -56,6 +56,8 @@ const ITEMS: &[Item] = &[
     // RESTART settings (saved to potatovi-settings.txt; require SAVE AND RESTART NOW)
     Item { var: "VICTORY_MENU_PRESET", label: "PRESET PROFILE", values: &[("low", "LOW (6GB)"), ("mid", "MID (540P)"), ("high", "HIGH (SERIES X)")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE TARGET", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
+    Item { var: "VICTORY_DLSS", label: "NVIDIA DLSS (RTX)", values: ON_OFF, live: false },
+    Item { var: "VICTORY_DLSS_MODE", label: "DLSS SCALE MODE", values: &[("ultraperformance", "360P TO 1080P"), ("performance", "540P TO 1080P"), ("balanced", "626P TO 1080P"), ("quality", "720P TO 1080P"), ("dlaa", "1080P DLAA")], live: false },
     Item { var: "VICTORY_RENDER_SCALE", label: "3D RENDER SCALE", values: &[("0.5", "0.50 (540P)"), ("0.3334", "0.33 (360P)"), ("0.6667", "0.67 (720P)"), ("", "AUTO (NATIVE)")], live: false },
     Item { var: "VICTORY_LOD_BIAS", label: "TEXTURE MIP BIAS", values: &[("1.0", "1.0 (SAFE)"), ("", "0 (NATIVE)"), ("2.0", "2.0 (LOW)"), ("3.0", "3.0 (POTATO)")], live: false },
     Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEX DIM (WARN)", values: &[("", "FULL (SAFE)"), ("1024", "1024PX"), ("512", "512PX"), ("256", "256PX")], live: false },
@@ -340,7 +342,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.9 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V9.0 DLSS MENU        F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];

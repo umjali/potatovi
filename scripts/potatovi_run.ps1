@@ -160,6 +160,10 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_JOIN_PARTS               = "8"
     $env:VICTORY_JOIN_LISTS               = "96"
     $env:VICTORY_UPLOAD_AHEAD             = "1"
+    if ($env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
+        $env:VICTORY_DLSS                 = "1"
+        $env:VICTORY_DLSS_MODE            = "ultraperformance"
+    }
 }
 
 if ($EffectiveProfile -eq "low") {
@@ -197,6 +201,10 @@ foreach ($k in $Saved.Keys) {
 }
 
 $env:VICTORY_NO_LOOPBACK = "1"
+if ($env:VICTORY_DLSS -eq "1" -and $env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
+    $env:VICTORY_OWN_UPSCALER = "0"
+    Remove-Item "Env:VICTORY_RENDER_SCALE" -ErrorAction SilentlyContinue
+}
 
 $exeItem = Get-Item $Exe
 $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -206,7 +214,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.9 (SUPER CPU+MEM: -1.2GB SHARED + MEM_RESET + ASYNC SWEEP/BURY + WC_NO_BACK + JOIN_PARTS + 4 COPY WORKERS) - Start: $nowStr")
+$banner.Add(" PotatoVI v9.0 (NVIDIA DLSS SUPER RESOLUTION + SUPER CPU+MEM) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

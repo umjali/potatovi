@@ -23,6 +23,9 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// DLSS Super Resolution & Streamline integration (`VICTORY_DLSS`).
+#[cfg(windows)]
+pub use victory_gpu::streamline;
 #[cfg(windows)]
 pub use victory_gpu::set_title_dir;
 #[cfg(all(windows, feature = "diagnostics"))]
