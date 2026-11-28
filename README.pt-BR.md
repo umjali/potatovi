@@ -1,131 +1,77 @@
-# VI-BR-PORT: a versão para placas de 8 GB
+# PotatoVI — Fork Focada em Compatibilidade com PCs Low-End
 
 [English](README.md) | **Português**
 
-Camada de compatibilidade que roda no Windows, de forma nativa, a versão de
-**Xbox Series X|S** (plataforma *Scarlett*, jogos feitos com o **GDK**) de um
-título, a partir dos arquivos do próprio usuário. O código x86-64 do console
-roda sem alteração dentro do nosso processo; por baixo dele ficam as bibliotecas
-do sistema do console reescritas (HLE) e um back-end Direct3D 12 que recompila
-os shaders da GPU do console (GFX10/RDNA2) para DXIL.
+O **PotatoVI** (`umjali/potatovi`, mantido por **Jali**) é uma fork comunitária do **VIctory** — uma camada de compatibilidade nativa para Windows que executa binários x86-64 de Xbox Series X|S (*Scarlett* / GDK) usando bibliotecas de sistema reescritas (HLE) e um backend Direct3D 12 que traduz shaders RDNA 2 (GFX10) para DXIL.
 
-Este fork tem um alvo só: **placa NVIDIA de 8 GB com ondas de 32 lanes**
-(testado numa RTX 4060 Ti) ligada a um **monitor 1080p**.
+**Objetivo principal:** Reunir e integrar os melhores componentes auditados de diversas forks da comunidade (`VIctory`, `VI-BR-PORT`, `Belobug`, `cool_fox`, `POTATO-AMD`, `VIctory-LITE` e `VIctory-NVIDIA`) buscando a **maior compatibilidade, estabilidade visual e desempenho possível em máquinas low-end / modestas** — com foco especial em **GPUs de 6 GB de VRAM, 16 GB de RAM e CPUs intermediárias** (testado em Intel Core i5-13420H + NVIDIA GeForce RTX 3050 6 GB Laptop).
 
-**Este repositório não contém arquivos, código ou recursos do jogo.** É preciso
-ter a sua própria cópia. Nada aqui tem ligação com o desenvolvedor ou a
-editora do jogo, nem é aprovado por eles.
+> **Aviso Legal e de Privacidade:** Este repositório **não contém arquivos, assets, dumps, saves ou SDKs proprietários de nenhum jogo**. Você precisa dos seus próprios arquivos originais. O isolamento offline (`VICTORY_NO_LOOPBACK=1`) é obrigatório por padrão. Este projeto não tem vínculo nem endosso de nenhuma desenvolvedora ou publicadora.
 
-## Onde está (2026-11-27)
+---
 
-**Jogável no prólogo da Lucia, na prisão**: a cela, o corredor e a sala comum, até a cutscene do escritório
-da conselheira, com o jogador no controle, no perfil Series S. No ramo de desenvolvimento a
-história segue dali até a primeira missão em mundo aberto (o barco), a cerca de 20 a 22 fps.
+## Branches
+- **`main`** — Branch principal do **PotatoVI** focada em PCs low-end / NVIDIA 6 GB VRAM + DLSS (`v9.4.0`).
+- **`POTATO-AMD`** — Branch irmã focada em AMD RDNA 2 (Ryzen 5 5600G + RX 6750 XT), origem do `VICTORY_LAND_ON_DEMAND` e da câmera por mouse nativo.
 
-**Vídeo** (NVIDIA RTX 4060 Ti 8 GB, a caminhada na prisão com o fps na tela):
-<https://youtu.be/HI7cEpJPhP4>
+---
 
-### Benchmark
+## Principais Implementações e Componentes Integrados (`v9.4.0`)
 
-Build release do commit `8bb5142d`, perfil Series S, janela 1920x1080, upscaler do próprio
-jogo. PC: RTX 4060 Ti 8 GB (driver 621.40), i7-13700K, 64 GB de RAM, Windows 11. Medido em
-26/11/2026, numa máquina só.
+### 1. NVIDIA DLSS Super Resolution e GPU Dedicada
+- **NVIDIA DLSS via Streamline SDK** (`crates/victory-gpu/src/streamline.rs`): escalonamento real `540p → 1080p` (Performance) / `360p → 1080p` (Ultra Performance) no Series S e Series X, sem camada dupla de FSR, com reset automático de histórico temporal em engasgos graves (`frame_ms > 400 ms`).
+- **Seleção forçada de GPU dedicada em 3 camadas:** `IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE)`, exports `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance` e executável dedicado `PotatoVI.exe`.
+- **Menu In-Game (F1)** (`crates/victory-gpu/src/host/menu.rs`): ajustes ao vivo (*LIVE*) e salvos para o próximo boot (`potatovi-settings.txt`) com reinício automático (`SAVE AND RESTART NOW`).
 
-| Cena | Como foi medido | Resultado |
-|---|---|---|
-| Prisão, andando | caminhada de 3 min por script (teclas pelo `VICTORY_KEYS_FILE`), a partir do save da cela; média das linhas de quadro do log | **24,0 fps** (pior linha 16,3) |
-| Prisão, andando, vindo da abertura | a mesma caminhada, 470 s depois de abrir o jogo | 22,9 fps (pior linha 14,4) |
-| Prisão, andando, com `VICTORY_ASYNC_SUBMIT=1` | a mesma caminhada | 24,3 fps (pior linha 18,6) |
-| Prisão, personagem parada na cela | linhas de quadro do log, 35 s seguidos | **30,0 fps** (33,3 ms, o teto do jogo)¹ |
-| Cutscene 3D da abertura | 40 a 75 s depois de abrir a janela | 21,2 fps |
-| Vídeo da abertura | | 30 fps |
+### 2. Estabilidade em 6 GB de VRAM e Correções NVIDIA
+- **Fix de Raw Buffer Twins desalinhados na NVIDIA** (`descriptor/host.rs` + `shadow.rs`): redireciona SRVs raw desalinhados do RDNA 2 para `shadow::exact` com **pool de reciclagem por potência de 2** (teto de 64 MiB) — reduzindo views nulas em ~98% (`340 → 5/frame`, corrigindo sumiço de geometria/props) sem travar a CPU com `CreateCommittedResource` / `MakeResident`.
+- **Sobrevivência em 6 GB de VRAM:** `let_go_idle()` limitado (`504 ms máx → 0,3 ms média`), `Spans::note` com checagem de overlap real (`96k → 51` invalidações), `VICTORY_KEEP_SHOWN=2`, blocos de textura de 16 MiB e **log de VRAM por categoria em release** (portado do `cool_fox`).
+- **Filtro de passes secundários RAGE** (`VICTORY_STRIP_PASSES` em `pipeline.rs`): opção para remover ~4.600 passes secundários (`mirror`, `shadows`, `vfx`, `puddle`, `trail`, `fx`) mantendo personagens, cabelo, geometria principal e UI.
+- **Workaround de spin-wait Wave64 na NVIDIA:** pula `CS_DefragHeap_ComputeRelocations` (`02384a60fda6f2d0`, do `cool_fox` / `VIctory-NVIDIA`), que trava em spin-wait entre duas Warp32 na NVIDIA.
 
-¹ medido no ramo de teste do cabelo, um commit à frente deste.
+### 3. Otimizações Estruturais de CPU (Integração Multi-Fork)
+- **Belobug Porte 2 (`VICTORY_PORT_DESCRIPTORS=1` + PR #354):** desvia em memória as 6 instruções de gravação de descritor do jogo + `memcpy/memmove`, derrubando o `heap_sync` de ~547 mil slots/frame (`25,8 ms`) para ~41k–84k slots/frame (`9–15 ms`).
+- **Belobug Porte 6 (`VICTORY_PORT_GUARD=1`) e Porte 7 (`VICTORY_PORT_JOURNAL=1`):** lock compartilhado de guardas por bloco, planejamento paralelo por lista e journal de páginas sharded em 64 partes.
+- **Belobug Fila de Upload Assíncrona (`VICTORY_UP_QUEUE=1`) e Agrupamento de Barriers (`VICTORY_JOIN_BARRIERS=1`).**
+- **`cool_fox` Porte 5 (`VICTORY_PORT_CBV=1`):** constant buffers lidos em *zero-copy* direto da memória do jogo.
+- **`POTATO-AMD` Leitura sob Demanda (`VICTORY_LAND_ON_DEMAND=1`, `ondemand.rs`):** adia a cópia GPU→RAM de blocos de 64 KiB até que o jogo realmente acesse o bloco (~99% são sobrescritos sem nunca serem lidos).
+- **Hot-paths de CPU + Compilação:** `bury()` assíncrono + `RETIRE_TLS` (`land::the rest`: `44,4 ms → 0,16 ms`), `FastViewMap` + caches TLS lock-free, `VICTORY_FILL_TITLE=1`, `VICTORY_LATE_WAIT_LISTS=512`, alocador global **`mimalloc`** e perfil **`[profile.fast]`** (`lto = "fat"`, `codegen-units = 1`).
+- **Extras de Áudio e Controle:** convoluções mono de Áudio DSP (`convolve.rs` do `cool_fox` para TVs, telefone e reverb) e câmera/mira nativa no mouse (`VICTORY_MOUSE_LOOK=1` da `POTATO-AMD`, opcional no menu F1).
 
-Andando na prisão a placa fica 93 a 97% ocupada: o limite ali é a GPU. O alvo é 33 ms
-(30 fps) estáveis.
+---
 
-O que cada mudança deste fork mediu, antes e depois, com o commit de cada uma:
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+## Como Compilar (Windows)
 
-O fps ao longo de uma rodada inteira, das linhas de quadro do próprio log (a faixa azul é a
-caminhada por script):
+Requer **Rust 1.88+** e **Visual Studio 2022 Build Tools (x64 MSVC)**.
 
-![fps na prisão, main](docs/img/fps-prisao-main.svg)
-
-![fps na prisão com VICTORY_ASYNC_SUBMIT=1](docs/img/fps-prisao-async.svg)
-
-Os gráficos são gerados dos logs; este repositório não guarda capturas do jogo
-([docs/asset-policy.md](docs/asset-policy.md)).
-
-**Estabilidade:** nenhuma queda nem perda da placa nas rodadas de 26/11 com a configuração
-abaixo (mais de 30 rodadas de 7 a 12 minutos). Sessões longas ainda não foram medidas.
-
-**Problemas conhecidos de imagem:** neblina grossa demais na sala comum; num quadro
-ocasional as paredes somem ou a luz interna apaga; o vidro das janelas não é desenhado
-(o shader de transmissão era recusado pela placa; corrigido no ramo de desenvolvimento);
-a tatuagem do braço do guarda sai com cor errada; 35 programas de luz, sombra e neblina
-ainda são traduzidos de forma aproximada em placas de 32 lanes; no mundo aberto o barco sai
-sem luz e o mar mostra retângulos pretos perto do horizonte.
-
-## O que este fork acrescenta
-
-- **`VICTORY_RT_MISS=1`**: o teste de raio não acerta nada; sem a estrutura de ray
-  tracing montada, as sombras de luzes locais saíam de lixo (rosto preto ou com "purpurina").
-- **Skinning do ray tracing pulado** com `RT_MISS=1`: os 30 programas `CSComputeSkinning*`
-  (`bvh_skinning`) refaziam a pose de todo personagem só para a estrutura de ray tracing,
-  que ninguém usa assim, e eram a maior parte do tempo da placa (~6,8 → ~10,9 fps no
-  Series S). `VICTORY_RT_SKIN=1` volta a rodá-los.
-- **Assado de decoração do rosto reconhecido pelo nome** (`PS_DecorationBlend_*`,
-  `PS_BakeDecorations_*`, 51 programas): a lista de 4 hashes deixava de fora o que
-  faz os rostos da cutscene, e o rosto saía preto.
-- **Listas de memória alterada compactadas em vez de apagadas** quando enchem: apagar
-  deixava texturas com bytes velhos depois de a memória mudar.
-- **Composição de planos do present** (Series S: o mundo e a interface em planos separados),
-  enviada à frente como o present de um plano só, sem esperar a placa.
-- **Boca e expressões dos rostos**: a rede que anima os rostos guarda os valores em buffers
-  de 16 bits e a tradução os lia como zero nas tabelas de descritores; agora são movidos
-  como inteiros de 16 bits e a boca abre e fecha nas falas.
-- **Sombras em cascata exatas em placas de 32 lanes** (NVIDIA) e **views de textura
-  escritas pela placa** copiadas da própria textura.
-- **Janela "Brazil | VIctory"** com a logo do fork (`VICTORY_ICON`) e
-  **`VICTORY_KEYS_FILE`**: uma tecla escrita num arquivo é apertada no jogo sem precisar
-  de foco (para scripts que passam pelos termos e pelo seletor de conta).
-- **Vídeo da abertura sem voltar quadros**: cada lista tem o seu próprio buffer de upload
-  para os planos de vídeo escritos pela CPU; com vários quadros em voo, um quadro
-  sobrescrevia o anterior e os letreiros da abertura voltavam no meio do fade.
-- **Textura nova só aparece depois do upload** (`VICTORY_SHOW_AFTER`, agora ligado; `0`
-  desliga): um pedaço reaproveitado do pool mostrava bytes velhos, e o banco do carro
-  da abertura virava um quadriculado verde e azul.
-- **Patches do título também no release** (`VICTORY_UPSCALER=6`: o upscaler do próprio
-  jogo no Series S, já que os passes do FidelityFX não têm DXIL aqui).
-- **Pipelines**: pilha de 64 MB para o compilador do driver da NVIDIA, compute começando
-  na criação, espera de 500 ms só nos 60 primeiros quadros (8 ms depois) e uma pipeline
-  atrasada segurando só o primeiro quadro que a pede.
-- **wave64 em placas de 32 lanes**: programas que pediriam ondas de 64 lanes usam a forma larga.
-- **DirectStorage** grava em páginas somente leitura como o motor do console.
-- `VICTORY_NO_WATCHDOG`, `VICTORY_NULL_MAGENTA` (diagnóstico) e o teto de 262.144
-  faixas remapeadas.
-
-## Como rodar
-
-```powershell
-copy victory.example.toml victory.toml      # e aponte game_dir para a sua cópia
-cargo build --locked --release -p victory
-target\release\PotatoVI.exe shaders <os arquivos de shaders do jogo>
-target\release\PotatoVI.exe run <o executável do jogo> --console series-s --execute
+```cmd
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+set RUSTFLAGS=-C target-cpu=native
+cargo build --profile fast -p victory
 ```
 
-Configuração usada nas medições acima: `VICTORY_RT_MISS=1`, `VICTORY_RELAY=2`, `VICTORY_CARD_STEPS=2`,
-`VICTORY_THIN=0`, `VICTORY_DISPLAY_MODE=1920x1080`, `VICTORY_PIPELINE_BOOK=1`,
-`VICTORY_MEMORY_CARD_MB=1024`, `VICTORY_UPSCALER=6`, `VICTORY_AMBIENT=constant:0.1`,
-`VICTORY_AMBIENT_AIR=0.8`, `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_PORT_CONSTANTS=1` (Series S). Não ligue
-`VICTORY_THIN=1` numa NVIDIA (o fps cai a menos da metade).
-`VICTORY_AMBIENT=constant:0.1`: sem raios, as sondas de luz indireta deixam blocos
-coloridos nas paredes (a mancha roxa da cela); uma luz indireta constante e fraca tira
-os blocos e mantém a noite escura. A estimativa (`VICTORY_AMBIENT=<número>`) posteriza
-paredes e pele, e níveis constantes altos deixam a noite clara como dia.
+Executável gerado: `target\fast\PotatoVI.exe`
 
-## Licença
+Para build de diagnóstico (painel F3, captura de frame e profiling):
+```cmd
+cargo build --profile diag -p victory --features diagnostics
+```
 
-GPL-3.0-or-later, como o VIctory. Ver [LICENSE](LICENSE).
+### Pré-compilação de Shaders e Pipelines
+```cmd
+PotatoVI.exe warm --used --jobs 8   # Aquecimento rápido (~3.500 pipelines iniciais)
+PotatoVI.exe warm --jobs 8          # Aquecimento completo (todos os pipelines conhecidos)
+```
+
+---
+
+## Créditos e Licença
+Construído com base no trabalho incrível da comunidade **VIctory** e suas forks:
+- **VIctory** (upstream)
+- **VI-BR-PORT**
+- **Belobug** (`VIctory-Belobug-AMD`: Portes 2, 6, 7, `UP_QUEUE`, `JOIN_BARRIERS`)
+- **DoubleGhosty / `cool_fox`** (Porte 5 `port_cbv`, convoluções de Áudio DSP, diagnóstico de VRAM por categoria, hash de defrag NVIDIA)
+- **POTATO-AMD** (`ondemand.rs` leitura sob demanda, mouse look nativo, `mimalloc` + perfil `fast`)
+- **VIctory-LITE** e **VIctory-NVIDIA**
+
+Licenciado sob **GPL-3.0-or-later** (veja [Cargo.toml](Cargo.toml)).
