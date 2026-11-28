@@ -587,7 +587,9 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        // Uninitialized / placeholder views with address 0 must not enter
+        // `Spans` or evict one another (prevents false `stale` null wipes).
+        if start == 0 || end <= start {
             return Vec::new();
         }
         let rule = self.rule;
@@ -962,20 +964,43 @@ impl TextureQueue {
             class.push((w.written, index, w.write));
         }
         // By the number of the write, counted over the run.
+        // Interleave `again` and `fresh` 1:1 (alternating newest/oldest within
+        // each) so newly-written scene textures are never starved behind
+        // unmapped retries and older retries cannot starve for 1000+ frames.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
+        let (mut a_new, mut a_old) = (0, again.len());
+        let (mut f_new, mut f_old) = (0, fresh.len());
+        let mut a_take_new = true;
+        let mut f_take_new = true;
+        while order.len() < max && (a_new < a_old || f_new < f_old) {
+            if a_new < a_old {
+                let item = if a_take_new {
+                    let v = again[a_new];
+                    a_new += 1;
+                    v
+                } else {
+                    a_old -= 1;
+                    again[a_old]
+                };
+                a_take_new = !a_take_new;
+                order.push((item.1, item.2));
+            }
+            if order.len() < max && f_new < f_old {
+                let item = if f_take_new {
+                    let v = fresh[f_new];
+                    f_new += 1;
+                    v
+                } else {
+                    f_old -= 1;
+                    fresh[f_old]
+                };
+                f_take_new = !f_take_new;
+                order.push((item.1, item.2));
             }
         }
-        order.truncate(max);
         order
     }
 

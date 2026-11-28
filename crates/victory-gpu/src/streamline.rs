@@ -1271,7 +1271,13 @@ pub(crate) fn submitted(id: u64) {
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let mut camera = up.camera;
+    // On severe frame hitches (>400 ms), temporal history is stale relative to
+    // the advancing game logic; reset DLSS history to prevent persistent
+    // datamoshing/smearing.
+    if up.frame_ms > 400.0 {
+        camera.reset = true;
+    }
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
