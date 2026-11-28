@@ -94,6 +94,9 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
+    /// 0 not known yet, 1 no, 2 yes.
+    wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -104,13 +107,19 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+/// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM:
+/// keeps the CPU reference mirror out of WDDM `NON_LOCAL` Shared GPU memory
+/// when `VICTORY_SEND_OWN` is active (`VICTORY_CARD_CPU_HEAP=1`).
+enum CardCpu {
+    Gpu(ID3D12Resource),
+    Cpu(#[allow(dead_code)] Box<[u8]>),
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
-    /// The CPU's side, in the PC's memory: what `data` maps. Title memory
-    /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// The CPU's side (D3D12 shared buffer or plain host heap).
+    cpu: CardCpu,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -249,6 +258,18 @@ fn card_limits() -> (u64, u64) {
             "card buffer limits"
         );
         (min_bytes, max_bytes)
+    })
+}
+
+/// Whether card buffers may keep their CPU-side reference in plain host heap
+/// memory (`CardCpu::Cpu`) instead of a D3D12 `NON_LOCAL` shared buffer
+/// (`VICTORY_CARD_CPU_HEAP=0` disables).
+fn card_cpu_heap_ok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_UPCHECK").is_none_or(|v| v != "1")
+            && std::env::var_os("VICTORY_CARD_CPU_HEAP").is_none_or(|v| v != "0")
     })
 }
 
@@ -2047,6 +2068,67 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// did not come back yet, or never will (a write through a view nobody
 /// declared): what stood on the card, newer, was gone.
 ///
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console, the GDK's read-back memory is cacheable).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| {
+        if len == 0 {
+            from != at
+        } else {
+            to <= at || from >= end
+        }
+    });
+}
+
+/// Whether all of `[start, start + len)` lies in write-combined title memory.
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether what shaders write into large copies of write-combined title memory
+/// stays in the host copy and is not snapshotted, compared, fetched and merged
+/// back into title memory (`VICTORY_WC_NO_BACK=1`; off by default).
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// Smallest copy whose shader writes [`wc_no_back`] leaves without write-back,
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). Keeping small buffers
+/// (<1024 KiB, e.g. exposure read-backs) on normal write-back preserves lighting.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    })
+}
+
+/// Bytes shaders were declared to write in write-combined copies and left
+/// without copy-back ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// What it rests on: the CPU's side is what the card's side was last known
 /// to hold, for every range no shader may be writing (no refresh touches
 /// the others). So a dword goes up only if title memory holds another value
@@ -3070,6 +3152,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            wc: AtomicU8::new(0),
             mapped: false,
             place: None,
         }
@@ -3100,9 +3183,38 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Write-combined title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK` + `VICTORY_WC_NO_BACK_MIN_KB`): what shaders
+        // write stays in the host copy without GPU->CPU readback overhead.
+        if wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); cached once.
+    fn write_combined(&self) -> bool {
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: shader writes kept on host without copy-back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4268,7 +4380,11 @@ impl Shadow {
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        let staging = match &card.cpu {
+            CardCpu::Gpu(res) => res,
+            CardCpu::Cpu(_) => &self.buffer,
+        };
+        Some((staging, before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4500,7 +4616,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                cpu: CardCpu::Gpu(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -4644,7 +4760,7 @@ impl Shadow {
 
 #[cfg(test)]
 mod land_tests {
-    use super::{Card, PIECE, Shadow};
+    use super::{Card, CardCpu, PIECE, Shadow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -4656,11 +4772,11 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            cpu: CardCpu::Gpu(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
+            touched: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5064,29 +5180,53 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
+        // Place card buffers with plain host-heap CPU backing when
+        // `VICTORY_SEND_OWN` is on, keeping their CPU copies out of WDDM
+        // `NON_LOCAL` Shared GPU memory.
+        let (buffer, data, card) = if card_cpu_heap_ok()
+            && let Some(on_card) = card_for(size)
+        {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a buffer's host copy is in the card's memory (CPU side in host heap)"
+            );
+            let alloc_len = (len as usize).max(64).next_multiple_of(64);
+            let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
+            let data = cpu.as_mut_ptr();
+            let card = Card {
+                cpu: CardCpu::Cpu(cpu),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
                 touched: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
+                size,
+            };
+            (on_card, data, Some(card))
+        } else {
+            let (buffer, data) = host()?.shared_buffer(size)?;
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+            match card_for(size) {
+                Some(on_card) => {
+                    crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                    tracing::info!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        "a buffer's host copy is in the card's memory"
+                    );
+                    let card = Card {
+                        cpu: CardCpu::Gpu(buffer),
+                        before: Mutex::default(),
+                        dirty: Mutex::default(),
+                        sent: Mutex::default(),
+                        touched: Default::default(),
+                        size,
+                    };
+                    (on_card, data, Some(card))
+                }
+                None => (buffer, data, None),
             }
-            None => (buffer, None),
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5285,17 +5425,34 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let (buffer, data, cpu) = if card_cpu_heap_ok() {
+        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+            host.uav_buffer(len)
+        } else {
+            None
+        };
+        let buffer = match on_card {
+            Some(buffer) => buffer,
+            None => host.shared_buffer(len)?.0,
+        };
+        let alloc_len = (len as usize).max(64).next_multiple_of(64);
+        let mut heap = vec![0u8; alloc_len].into_boxed_slice();
+        let data = heap.as_mut_ptr();
+        (buffer, data, CardCpu::Cpu(heap))
     } else {
-        None
+        let (staging, data) = host.shared_buffer(len)?;
+        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+            host.uav_buffer(len)
+        } else {
+            None
+        };
+        let buffer = match on_card {
+            Some(buffer) => buffer,
+            None => host.shared_buffer(len)?.0,
+        };
+        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+        (buffer, data, CardCpu::Gpu(staging))
     };
-    let buffer = match on_card {
-        Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
-    };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -5305,7 +5462,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        cpu,
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -5394,7 +5551,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                cpu: CardCpu::Gpu(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5643,6 +5800,27 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+
+    #[test]
+    fn write_combined_regions() {
+        let base = 0x7f00_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        assert!(!is_write_combined(base as u64 + 0xff_f000, 0x2000), "past its end");
+        assert!(!is_write_combined(base as u64 - 0x1000, 0x2000), "before its start");
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(!is_write_combined(base as u64, 0x1000), "part of it decommitted");
+        let other = base + 0x1000_0000;
+        title_memory_write_combined(other, 0x100_0000);
+        write_combined_freed(other, 0);
+        assert!(!is_write_combined(other as u64, 0x1000), "the allocation released");
     }
 }
 

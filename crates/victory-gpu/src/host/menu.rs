@@ -340,7 +340,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.8 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V8.9 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];

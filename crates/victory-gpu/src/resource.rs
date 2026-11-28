@@ -434,6 +434,31 @@ pub(crate) fn twin_plane_resource<'a>(
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
+/// Shared scratch buffers for depth-stencil twin copies, one per power-of-two
+/// size class (upstream #2162): avoids allocating a dedicated VRAM copy buffer
+/// for each of the 35+ depth twins. Safe because every twin copy starts in
+/// `COMMON` and returns to `COMMON` on the direct queue.
+#[cfg(windows)]
+fn shared_twin_scratch(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    struct Pool(Vec<(u64, ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Pool {}
+    static SCRATCH: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool(Vec::new()));
+    let class = size.max(1 << 16).next_power_of_two();
+    let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, buffer)) = pool.0.iter().find(|(c, _)| *c == class) {
+        return Some(buffer.clone());
+    }
+    let buffer = host.uav_buffer(class)?;
+    crate::host::name(&buffer, || format!("depth twin shared scratch {class:#x}"));
+    pool.0.push((class, buffer.clone()));
+    Some(buffer)
+}
+
 /// The colour twin for a texture described by `desc` whose host copy is
 /// `depth`, if the title asks for depth and unordered access both and the
 /// host can copy between the two: the same size, mips and slices in the
@@ -535,7 +560,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
+        let Some(buffer) = shared_twin_scratch(host, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };

@@ -151,6 +151,15 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_SCRATCH_SPARE_MB         = "192"
+    $env:VICTORY_SEND_SPARE_MB            = "64"
+    $env:VICTORY_CARD_CPU_HEAP            = "1"
+    $env:VICTORY_SWEEP_ASYNC              = "1"
+    $env:VICTORY_BURY_ASYNC               = "1"
+    $env:VICTORY_WC_NO_BACK               = "1"
+    $env:VICTORY_WC_NO_BACK_MIN_KB        = "1024"
+    $env:VICTORY_JOIN_PARTS               = "8"
+    $env:VICTORY_JOIN_LISTS               = "96"
+    $env:VICTORY_UPLOAD_AHEAD             = "1"
 }
 
 if ($EffectiveProfile -eq "low") {
@@ -197,7 +206,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.8 (2.4GB RESIDENT TEXTURES + ZERO VRAM OVERFLOW + NIGHT HEADLIGHT FLOOR + SKIP RT SHADOW) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.9 (SUPER CPU+MEM: -1.2GB SHARED + MEM_RESET + ASYNC SWEEP/BURY + WC_NO_BACK + JOIN_PARTS + 4 COPY WORKERS) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

@@ -409,6 +409,50 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the once-per-second sweep runs asynchronously on a low-priority
+/// background thread (`VICTORY_SWEEP_ASYNC=0` runs inline).
+fn sweep_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn low_host_ram() -> bool {
+    available_physical_ram().is_some_and(|b| b < 512 << 20)
+}
+
+fn schedule_sweep_async() {
+    static WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(false), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: lowers priority only for this background worker thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let Some((lock, cv)) = WAKE.get() else {
+                    return;
+                };
+                loop {
+                    let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*due {
+                        due = cv.wait(due).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *due = false;
+                    drop(due);
+                    let _ = std::panic::catch_unwind(sweep_now);
+                }
+            });
+        pair
+    });
+    if let Ok(mut due) = pair.0.try_lock() {
+        *due = true;
+        pair.1.notify_one();
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -430,12 +474,33 @@ fn sweep() {
     {
         return;
     }
+    if sweep_async() && !low_host_ram() {
+        schedule_sweep_async();
+    } else {
+        sweep_now();
+    }
+}
+
+fn sweep_now() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    let incremental = sweep_async() && !low_host_ram();
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    if incremental {
+        std::thread::yield_now();
+    }
     crate::pipeline::trim_library();
+    if incremental {
+        std::thread::yield_now();
+    }
     crate::shadow::let_go_idle();
+    if incremental {
+        std::thread::yield_now();
+    }
     crate::texture::let_go_idle();
+    if incremental {
+        std::thread::yield_now();
+    }
     crate::resource::let_go_idle();
 }
 
@@ -487,10 +552,14 @@ fn bury_lag() -> u64 {
     *LAG.get_or_init(|| std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
+/// Whether retired D3D12 resources are dropped asynchronously on a background
+/// reaper thread (`VICTORY_BURY_ASYNC=0` drops inline).
+fn bury_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn bury_now(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,6 +570,64 @@ fn bury(finished: u64) {
         retired.drain(..n).collect()
     };
     drop(done);
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
+/// numbers come in order, but for threads that overtake each other: one of
+/// those is dropped a little later than it could be.
+fn bury(finished: u64) {
+    if !bury_async() || low_host_ram() {
+        bury_now(finished);
+        return;
+    }
+    static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+    TARGET.fetch_max(finished, Ordering::Release);
+    let now = now_ms();
+    let last = LAST_WAKE.load(Ordering::Relaxed);
+    if now < last + 100
+        || LAST_WAKE
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(0u64), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: lowers priority only for this background worker thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let Some((lock, cv)) = WAKE.get() else {
+                    return;
+                };
+                let mut seen = 0u64;
+                loop {
+                    let target = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while *guard <= seen {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        seen = *guard;
+                        seen
+                    };
+                    let _ = std::panic::catch_unwind(|| bury_now(target));
+                }
+            });
+        pair
+    });
+    let target = TARGET.load(Ordering::Acquire);
+    if let Ok(mut guard) = pair.0.try_lock()
+        && target > *guard
+    {
+        *guard = target;
+        pair.1.notify_one();
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -8962,10 +9089,12 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if passes + compares > 0.0 {
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                     {wc_left:.1} MB write-combined left without copy-back (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
