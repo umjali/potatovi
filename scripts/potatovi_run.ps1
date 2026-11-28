@@ -116,10 +116,11 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_RIPE_BLOCKS              = "2"
     $env:VICTORY_WINDOW_KB                = "4096"
     $env:VICTORY_WINDOW_TAILS             = "0"
-    $env:VICTORY_WINDOWS_BAR_MB           = "1536"
+    $env:VICTORY_WINDOWS_BAR_MB           = "512"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
     $env:VICTORY_AUTO_WARM                = "1"
     $env:VICTORY_RT_MISS                  = "1"
+    $env:VICTORY_SKIP_RT_SHADOW           = "1"
     $env:VICTORY_CARD_STEPS               = "2"
     $env:VICTORY_CARD_COMPARE_JOIN        = "1"
     $env:VICTORY_CARD_REHASH_RUNS         = "1"
@@ -133,7 +134,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_AMBIENT                  = "0.8"
     $env:VICTORY_AMBIENT_ONCE             = "1"
     $env:VICTORY_AMBIENT_SPECULAR         = "1"
-    $env:VICTORY_AMBIENT_AIR              = "0.8"
+    $env:VICTORY_AMBIENT_AIR              = "1.5"
     $env:VICTORY_PIPELINE_BOOK            = "1"
     $env:VICTORY_CARD_AWAKE               = "0"
     $env:VICTORY_TEXTURE_NO_WAIT          = "1"
@@ -158,7 +159,7 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_RENDER_SCALE         = "0.5"
     $env:VICTORY_LOD_BIAS             = "1.0"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "76"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "86"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
@@ -196,7 +197,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.7 (4MB NON-OVERLAP GRID + SHARED AUTO-EVICT GUARD + 16MB POOL + REBAR 1.5GB + 100% SPECULAR) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.8 (2.4GB RESIDENT TEXTURES + ZERO VRAM OVERFLOW + NIGHT HEADLIGHT FLOOR + SKIP RT SHADOW) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

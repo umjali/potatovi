@@ -506,16 +506,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, shared_budget, shared_used]) = host.video_memory() {
-        // Under WDDM Shared GPU Memory pressure (>= 60%), allow ReBAR offload
-        // up to 97% VRAM (~5.07 / 5.23 GB on 6 GB RTX 3050) instead of stopping
-        // at 80%, shifting maximum window load out of System RAM / Shared GPU Memory.
-        let vram_pct = if shared_budget > 0 && shared_used >= shared_budget / 100 * 60 {
-            97
-        } else {
-            85
-        };
-        if used + size > budget / 100 * vram_pct {
+    if let Some([budget, used, ..]) = host.video_memory() {
+        // Keep ReBAR window placement strictly under 84% VRAM (~4.40 / 5.23 GB)
+        // so it NEVER pushes total VRAM past 100% budget (which caused WDDM
+        // VRAM-to-RAM paging dips and evicted ~2.4 GB of resident textures).
+        // Shared GPU Memory is safely bounded by `evict_stale_window_slots`.
+        if used + size > budget / 100 * 84 {
             return None;
         }
     }

@@ -49,8 +49,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "MINI FPS BAR", values: ON_OFF, live: true },
     Item { var: "VICTORY_AMBIENT", label: "INDIRECT LIGHT (GI)", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "INDOOR FOG CAP (GI)", values: &[("0.8", "0.8"), ("1.2", "1.2"), ("1.5", "1.5"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "VRAM TEXTURE LIMIT", values: &[("76", "76% (6GB)"), ("72", "72%"), ("80", "80%"), ("85", "85%"), ("90", "90%")], live: true },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "INDOOR FOG CAP (GI)", values: &[("1.5", "1.5 (NIGHT OK)"), ("0", "OFF"), ("1.2", "1.2"), ("0.8", "0.8 (TIGHT)")], live: true },
+    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "VRAM TEXTURE LIMIT", values: &[("86", "86% (6GB)"), ("80", "80%"), ("88", "88%"), ("90", "90%"), ("76", "76%")], live: true },
     Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER COMPILE WAIT", values: &[("500", "500 MS"), ("250", "250 MS"), ("100", "100 MS"), ("0", "0 MS")], live: true },
     Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEX READBACK", values: ON_OFF, live: true },
     // RESTART settings (saved to potatovi-settings.txt; require SAVE AND RESTART NOW)
@@ -60,7 +60,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LOD_BIAS", label: "TEXTURE MIP BIAS", values: &[("1.0", "1.0 (SAFE)"), ("", "0 (NATIVE)"), ("2.0", "2.0 (LOW)"), ("3.0", "3.0 (POTATO)")], live: false },
     Item { var: "VICTORY_MAX_TEX_DIM", label: "MAX TEX DIM (WARN)", values: &[("", "FULL (SAFE)"), ("1024", "1024PX"), ("512", "512PX"), ("256", "256PX")], live: false },
     Item { var: "VICTORY_DYNAMIC_SLOTS", label: "DESCRIPTOR DYN SLOTS", values: &[("262144", "262K (SAFE)"), ("393216", "393K"), ("524288", "524K (MAX)")], live: false },
-    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR VRAM WINDOWS", values: &[("1536", "1536 MB (6GB)"), ("1024", "1024 MB"), ("512", "512 MB"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "REBAR VRAM WINDOWS", values: &[("512", "512 MB (6GB)"), ("1024", "1024 MB"), ("1536", "1536 MB"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_WINDOW_KB", label: "MEM WINDOW GRID", values: &[("4096", "4096 KB (SAFE)"), ("1024", "1024 KB"), ("512", "512 KB"), ("256", "256 KB")], live: false },
     Item { var: "VICTORY_LOW_DRAW_DISTANCE", label: "LOW DRAW DISTANCE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MB", label: "GPU BUFFER CACHE", values: &[("640", "640 MB"), ("512", "512 MB"), ("768", "768 MB"), ("1024", "1024 MB")], live: false },
@@ -340,7 +340,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "POTATOVI V8.7 MENU             F1 OR ESC CLOSES".to_owned(),
+            "POTATOVI V8.8 MENU             F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER RUNS".to_owned(),
             String::new(),
         ];
