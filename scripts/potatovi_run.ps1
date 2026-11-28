@@ -116,7 +116,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_RIPE_BLOCKS              = "2"
     $env:VICTORY_WINDOW_KB                = "4096"
     $env:VICTORY_WINDOW_TAILS             = "0"
-    $env:VICTORY_WINDOWS_BAR_MB           = "512"
+    $env:VICTORY_WINDOWS_BAR_MB           = "384"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
     $env:VICTORY_AUTO_WARM                = "1"
     $env:VICTORY_RT_MISS                  = "1"
@@ -146,9 +146,10 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_TITLE_PRIORITIES         = "0"
     $env:VICTORY_OWN_UPSCALER             = "1"
     $env:VICTORY_VSYNC                    = "0"
-    $env:VICTORY_CARD_BUFFERS_MB          = "640"
-    $env:VICTORY_MEMORY_CARD_MB           = "640"
+    $env:VICTORY_CARD_BUFFERS_MB          = "384"
+    $env:VICTORY_MEMORY_CARD_MB           = "384"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
+    $env:VICTORY_KEEP_SHOWN               = "2"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_SCRATCH_SPARE_MB         = "192"
     $env:VICTORY_SEND_SPARE_MB            = "64"
@@ -171,7 +172,7 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_RENDER_SCALE         = "0.5"
     $env:VICTORY_LOD_BIAS             = "1.0"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "86"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "94"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
