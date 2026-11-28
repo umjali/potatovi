@@ -3855,8 +3855,31 @@ fn buffer_srv(
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+                // NVIDIA fallback: `move_raw` only patches AMD CPU descriptor
+                // layouts. Reuse/create an exact 16-byte-aligned shadow copy
+                // starting at `exact_addr` (`offset = 0`) instead of zeroing
+                // the twin to `null_buffer_view` (fixes ~340 null raw twins/frame
+                // on NVIDIA that caused missing geometry/props).
+                let exact_addr = shadow.span().0 + first * 4 + u64::from(by);
+                let exact_bytes = u64::from(count).saturating_mul(4).saturating_sub(u64::from(by));
+                let exact_dwords = u32::try_from(exact_bytes / 4).ok().filter(|&n| n > 0);
+                if let (Some(exact_dwords), Some(exact)) =
+                    (exact_dwords, crate::shadow::exact(exact_addr, exact_bytes))
+                {
+                    desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: exact_dwords,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    };
+                    // SAFETY: live exact shadow buffer aligned at `offset = 0`.
+                    unsafe {
+                        host.device.CreateShaderResourceView(&exact.buffer, Some(&desc), twin);
+                    }
+                } else {
+                    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    null_buffer_view(twin);
+                }
             }
         } else {
             null_buffer_view(twin);
