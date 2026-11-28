@@ -332,13 +332,25 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::ShadowMask
     } else if has(b"slod") || has(b"SLOD") || has(b"tree_imposter") || has(b"TreeImposter") || has(b"grass") || has(b"Grass") {
         RayOnly::LowDrawDistance
+    } else if has(b"CS_RayMiss_Volumetrics")
+        || has(b"CS_AccumulateLocalLightInscatteringVolume")
+        || has(b"VolumetricCloud")
+        || has(b"VolumetricFog")
+        || has(b"MotionBlur")
+        || has(b"DepthOfField")
+        || has(b"LensFlare")
+        || has(b"ChromaticAberration")
+        || has(b"FilmGrain")
+    {
+        RayOnly::OptionalFx
     } else {
         RayOnly::No
     }
 }
 
-/// What a compute pipeline does only for rays ([`for_rays`]), or distant
-/// foliage/SLOD culling skipped when `VICTORY_LOW_DRAW_DISTANCE=1`.
+/// What a compute pipeline does only for rays ([`for_rays`]), distant
+/// foliage/SLOD culling (`VICTORY_LOW_DRAW_DISTANCE=1`), or heavy optional
+/// post/volumetric effects (`VICTORY_SKIP_FX=1`).
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RayOnly {
@@ -349,6 +361,7 @@ enum RayOnly {
     Trace,
     ShadowMask,
     LowDrawDistance,
+    OptionalFx,
 }
 
 #[cfg(all(test, windows))]
@@ -381,6 +394,7 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     static SHADOW: OnceLock<bool> = OnceLock::new();
     static LOW_DD: OnceLock<bool> = OnceLock::new();
+    static SKIP_FX: OnceLock<bool> = OnceLock::new();
     match kind {
         RayOnly::No => false,
         RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
@@ -393,6 +407,9 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
         }),
         RayOnly::LowDrawDistance => *LOW_DD.get_or_init(|| {
             std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
+        }),
+        RayOnly::OptionalFx => *SKIP_FX.get_or_init(|| {
+            std::env::var_os("VICTORY_SKIP_FX").is_some_and(|v| v == "1")
         }),
     }
 }
