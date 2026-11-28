@@ -5607,9 +5607,12 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    /// idle one stays for. Sized for multi-frame ring-buffer reuse on NVIDIA
+    /// (256/512 caused ~168 committed buffers/frame -> 347k MakeResident stalls).
+    const MANY: usize = 4096;
+    const LATELY: u64 = 16_384;
+    /// Hard RAM cap for idle exact-view buffers so the cache cannot bloat on 16 GB RAM.
+    const MAX_BYTES: u64 = 64 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
@@ -5626,10 +5629,14 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(shadow.clone());
     }
     if map.len() >= MANY {
+        let total_bytes: u64 = map.keys().map(|&(_, l)| l).sum();
+        let over_cap = total_bytes > MAX_BYTES;
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            Arc::strong_count(shadow) > 1
+                || crate::host::references(&shadow.buffer) > 1
+                || (!over_cap && *used + LATELY > now)
         });
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
