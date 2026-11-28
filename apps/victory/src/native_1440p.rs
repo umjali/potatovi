@@ -29,48 +29,62 @@ pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+/// `+0x247af25`: `cmp rax, 0x1fffff; jbe +1; int3` checking back-buffer pool
+/// leftover bytes (sized for 4K; jumps over `int3` for smaller Series X outputs
+/// like 1920x1080).
+const POOL_CHECK: u32 = 0x0247_af25;
+const STOCK_POOL_CHECK: [u8; 9] = [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc];
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+/// Patches `image` for a `width x height` SDR output (e.g. `1920x1080` or
+/// `2560x1440`) on Series X instead of 4K (`3840x2160`), eliminating 4K render
+/// target VRAM bloat while preserving Series X quality and enabling DLSS
+/// `640x360 -> 1920x1080` when paired with [`prepare_upscaler`].
+pub(super) fn prepare_output(image: &mut PreparedImage, width: u32, height: u32) -> Result<(u32, u32)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "1440p output is only known for the retail build {RETAIL_BUILD}"
+        "custom SDR output is only known for the retail build {RETAIL_BUILD}"
     );
 
     let mode = field::<16>(image, SDR_MODE)?;
     ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
+    mode[..4].copy_from_slice(&width.to_le_bytes());
+    mode[4..8].copy_from_slice(&height.to_le_bytes());
 
-    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
-    // rounded to 2 MiB, matching the title's allocation check.
-    let texture = Texture::new(&TextureDesc {
-        dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
-        depth_or_array: 1,
-        mips: 1,
-        format: 28,
-        samples: 1,
-        swizzle: Swizzle::SW_64KB_D_X,
-    })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
-    let pool_size =
-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
-    let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
-    ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
-    reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    // For 1440p, tighten the two-buffer scanout reservation to match 1440p;
+    // for smaller outputs (e.g. 1920x1080), keep the stock 64 MiB reservation
+    // so the title's scanout sub-allocations never run short (E_INVALIDARG)
+    // and jump over the 4K leftover-bytes `int3` at `+0x247af25`.
+    if (width, height) == (WIDTH, HEIGHT) {
+        let texture = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width,
+            height,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D_X,
+        })
+        .map_err(|error| anyhow::anyhow!("{width}x{height} scanout layout: {error:?}"))?;
+        let pool_size =
+            u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
+        let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
+        ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
+        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    } else if (width, height) != (3840, 2160) {
+        let check = field::<9>(image, POOL_CHECK)?;
+        ensure!(*check == STOCK_POOL_CHECK, "unexpected Series X scanout pool check");
+        check[6] = 0xeb; // jmp +1 over int3
+    }
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+    *scale = 1.0f32.to_le_bytes();
 
     // Settings lays out its preview panels with a viewport setter of its
-    // own that loads the legacy UI size (3840x2160) even when a 1440p UI
+    // own that loads the legacy UI size (3840x2160) even when a smaller UI
     // surface was made: it reads the selected SDR mode instead.
     let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
     ensure!(
@@ -79,6 +93,15 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     );
     let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
     viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    Ok((width, height))
+}
+
+/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
+/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
+pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+    prepare_output(image, WIDTH, HEIGHT)?;
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
+    *field::<4>(image, TEMPORAL_SCALE)? = (render_width as f32 / WIDTH as f32).to_le_bytes();
     Ok((render_width, render_height))
 }
 

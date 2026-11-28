@@ -96,7 +96,38 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = if let Some(mode) = upscaler {
+    let seriesx_1080p = matches!(console, Console::SeriesX)
+        && std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1");
+    let images = if seriesx_1080p {
+        let (ow, oh) = native_1440p::prepare_output(&mut prepared, 1920, 1080)?;
+        // SAFETY: single-threaded startup before any title or GPU thread exists.
+        unsafe {
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}"));
+        }
+        if let Some(mode) = upscaler {
+            match native_1440p::prepare_upscaler(&mut prepared, mode) {
+                Ok(()) => {
+                    unsafe {
+                        std::env::set_var("VICTORY_OWN_UPSCALER", "0");
+                        std::env::remove_var("VICTORY_RENDER_SCALE");
+                    }
+                    let [rw, rh] = mode.render_size([ow, oh]);
+                    println!(
+                        "display        {ow}x{oh} SDR (Series X 1080p), scene {rw}x{rh} -> {ow}x{oh} via DLSS ({})",
+                        mode.name()
+                    );
+                    cfg.cache_subdir(&format!("images/native-1080p-upscaler-{}-sdr", mode.name()))?
+                }
+                Err(e) => {
+                    println!("upscaling      FidelityFX path was not patched in: {e:#}");
+                    cfg.cache_subdir("images/native-1080p-sdr")?
+                }
+            }
+        } else {
+            println!("display        {ow}x{oh} SDR (Series X 1080p)");
+            cfg.cache_subdir("images/native-1080p-sdr")?
+        }
+    } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 // Disable `VICTORY_OWN_UPSCALER` and `VICTORY_RENDER_SCALE` in-process
