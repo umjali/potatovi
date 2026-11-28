@@ -157,8 +157,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_BURY_ASYNC               = "1"
     $env:VICTORY_WC_NO_BACK               = "1"
     $env:VICTORY_WC_NO_BACK_MIN_KB        = "1024"
-    $env:VICTORY_JOIN_PARTS               = "8"
-    $env:VICTORY_JOIN_LISTS               = "96"
+    $env:VICTORY_JOIN_PARTS               = "1"
     $env:VICTORY_UPLOAD_AHEAD             = "1"
     if ($env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
         $env:VICTORY_DLSS                 = "1"
