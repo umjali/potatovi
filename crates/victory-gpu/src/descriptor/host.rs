@@ -2829,6 +2829,51 @@ impl HostHeap {
         }
     }
 
+    /// Writes a 2D depth SRV for `texture` into dynamic slot `index` so
+    /// cross-list reflection stand-ins (`ambient::Role::Miss`) can read scene
+    /// depth on 100% of frames. Returns `[width, height]` on success.
+    pub(crate) fn depth_srv_at(&self, index: u32, texture: &ID3D12Resource) -> Option<[u32; 2]> {
+        let host = host()?;
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            return None;
+        }
+        let format = match d.Format {
+            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            }
+            DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => {
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            }
+            DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
+            _ => return None,
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        // SAFETY: valid dynamic slot on this heap and live depth resource.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(texture, Some(&desc), self.at(index));
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, Some(texture.clone()));
+        Some([d.Width as u32, d.Height])
+    }
+
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory, `size` bytes at `gpu` of `buffer`, which the slot holds.
     ///

@@ -105,18 +105,19 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_LIBRARY_LOCK             = "1"
     $env:VICTORY_LIBRARY_SAVE_LIVE        = "0"
     $env:VICTORY_SKIP_PIPELINES           = "1382c87722df533b,4ad6ea7a75ec2098"
-    $env:VICTORY_PIPELINE_WORKERS         = "4"
+    $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
     $env:VICTORY_PIPELINE_WAIT_MS         = "500"
     $env:VICTORY_DYNAMIC_SLOTS            = "262144"
     $env:VICTORY_TEXBACK_ASYNC            = "1"
     $env:VICTORY_KEEP_FREED               = "0"
+    $env:VICTORY_TEXTURE_BLOCK_MB         = "16"
     $env:VICTORY_RIPE_BLOCKS              = "2"
     $env:VICTORY_WINDOW_KB                = "256"
     $env:VICTORY_WINDOW_TAILS             = "1"
-    $env:VICTORY_WINDOWS_BAR_MB           = "1024"
-    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "128"
+    $env:VICTORY_WINDOWS_BAR_MB           = "1536"
+    $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
     $env:VICTORY_AUTO_WARM                = "1"
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_CARD_STEPS               = "2"
@@ -157,7 +158,7 @@ if ($EffectiveProfile -eq "low") {
     $env:VICTORY_RENDER_SCALE         = "0.5"
     $env:VICTORY_LOD_BIAS             = "1.0"
     $env:VICTORY_CARD_BUFFERS_MIN_MB  = "1"
-    $env:VICTORY_TEXTURE_ROOM_PERCENT = "72"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "76"
 } elseif ($EffectiveProfile -eq "mid" -or $EffectiveProfile -eq "diag") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
@@ -195,7 +196,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.5.1 (16MB STAGING + REBAR 1GB 92% + 256KB GRID + KEEP_FREED=0 + SPECULAR FALLBACK) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.6 (16MB TEX+STAGING + REBAR 1.5GB 97% VRAM + FAST SHARED SWEEP + 100% SPECULAR FIX) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

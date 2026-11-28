@@ -2752,7 +2752,7 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, host, heap.gpu_handle((start + offset * 4) / 32)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -2797,7 +2797,7 @@ impl State {
                 .filter(|u| u.kind == kind && u.root == RootType::Table)
                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(desc, _)| fits(desc))
+                .find(|(desc, _, _)| fits(desc))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -2807,7 +2807,7 @@ impl State {
             }),
             _ => entry(ResourceType::Uav, at),
         };
-        let Some((of, image)) = image else {
+        let Some((of, _, image)) = image else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
             return false;
         };
@@ -2818,9 +2818,14 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        struct LastDepth(ID3D12Resource);
+        // SAFETY: D3D12 resources are free-threaded COM interfaces.
+        unsafe impl Send for LastDepth {}
+        static LAST_SCENE_DEPTH: std::sync::Mutex<Option<LastDepth>> = std::sync::Mutex::new(None);
+        let mut new_depth: Option<(D3D12_GPU_DESCRIPTOR_HANDLE, [u32; 2], Option<u32>)> = None;
         let (depth, depth_size) = match role {
             Role::Resolve => {
-                let Some((seen, depth)) = usual_depth(DEPTH).or_else(|| {
+                let Some((seen, depth_res, depth)) = usual_depth(DEPTH).or_else(|| {
                     scan(ResourceType::Srv, &|d| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
                 }) else {
                     once!(?role, "no stand-in for the indirect light: missing depth SRV");
@@ -2830,7 +2835,8 @@ impl State {
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
-                self.ambient_depth = Some((depth, [seen.Width as u32, seen.Height], self.heaps[0]));
+                *LAST_SCENE_DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastDepth(depth_res.clone()));
+                new_depth = Some((depth, [seen.Width as u32, seen.Height], None));
                 (Some(depth), [seen.Width as u32, seen.Height])
             }
             Role::Miss => {
@@ -2858,16 +2864,36 @@ impl State {
                     )
                 };
                 let matched = usual_depth(MISS_DEPTH)
-                    .filter(|(d, _)| depth_like(d) && fits_miss(d))
+                    .filter(|(d, _, _)| depth_like(d) && fits_miss(d))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 2)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && depth32(d) && fits_ratio(d, 1)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && fits_miss(d)))
                     .or_else(|| scan(ResourceType::Srv, &|d| depth_like(d) && d.Width >= 128 && d.Height >= 72))
-                    .map(|(seen, depth)| (depth, [seen.Width as u32, seen.Height]))
+                    .map(|(seen, _, depth)| (depth, [seen.Width as u32, seen.Height]))
                     .or_else(|| {
                         self.ambient_depth
                             .filter(|(_, _, h)| *h == self.heaps[0])
                             .map(|(depth, sz, _)| (depth, sz))
+                    })
+                    .or_else(|| {
+                        // Cross-command-list fallback: `Role::Resolve` runs on another
+                        // list on Series S, so create a fresh dynamic SRV for the live
+                        // scene depth texture on THIS list's shader-visible heap.
+                        let depth_res = LAST_SCENE_DEPTH
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()?
+                            .0
+                            .clone();
+                        let index = heap.dynamic(1)?;
+                        let Some(sz) = heap.depth_srv_at(index, &depth_res) else {
+                            crate::descriptor::release_dynamic(self.heaps[0], index, 1);
+                            return None;
+                        };
+                        list.keep(&depth_res);
+                        let gpu = heap.gpu_handle(index);
+                        new_depth = Some((gpu, sz, Some(index)));
+                        Some((gpu, sz))
                     });
                 let Some((depth, sz)) = matched else {
                     crate::ambient::note_miss(MissNote::NotReady);
@@ -2876,7 +2902,7 @@ impl State {
                         .iter()
                         .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
                         .filter_map(|u| {
-                            let (d, _) = entry(ResourceType::Srv, (u.slot, u.table_offset_dwords))?;
+                            let (d, _, _) = entry(ResourceType::Srv, (u.slot, u.table_offset_dwords))?;
                             (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
                                 .then_some((u.slot, u.table_offset_dwords, d.Width, d.Height, d.Format.0))
                         })
@@ -2895,6 +2921,12 @@ impl State {
             }
             Role::Radiance | Role::Air => (None, [of.Width as u32, of.Height]),
         };
+        if let Some((gpu, sz, dyn_slot)) = new_depth {
+            if let Some(index) = dyn_slot {
+                self.dynamic.push((self.heaps[0], index, 1));
+            }
+            self.ambient_depth = Some((gpu, sz, self.heaps[0]));
+        }
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;

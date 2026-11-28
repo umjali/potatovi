@@ -507,13 +507,13 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, shared_budget, shared_used]) = host.video_memory() {
-        // Under WDDM Shared GPU Memory pressure (>= 65%), allow ReBAR offload
-        // up to 92% VRAM instead of stopping at 80%, so 6 GB / 16 GB laptops
-        // use their remaining VRAM headroom rather than overflowing Shared RAM.
-        let vram_pct = if shared_budget > 0 && shared_used >= shared_budget / 100 * 65 {
-            92
+        // Under WDDM Shared GPU Memory pressure (>= 60%), allow ReBAR offload
+        // up to 97% VRAM (~5.07 / 5.23 GB on 6 GB RTX 3050) instead of stopping
+        // at 80%, shifting maximum window load out of System RAM / Shared GPU Memory.
+        let vram_pct = if shared_budget > 0 && shared_used >= shared_budget / 100 * 60 {
+            97
         } else {
-            80
+            85
         };
         if used + size > budget / 100 * vram_pct {
             return None;
@@ -2824,12 +2824,24 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_frames = IDLE_FRAMES;
+        if let Some([_, _, shared_budget, shared_used]) = host().and_then(|h| h.video_memory())
+            && shared_budget > 0
+        {
+            if shared_used >= shared_budget / 100 * 80 {
+                idle_ms = idle_ms.min(300);
+                idle_frames = 2;
+            } else if shared_used >= shared_budget / 100 * 70 {
+                idle_ms = idle_ms.min(750);
+                idle_frames = 2;
+            }
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)

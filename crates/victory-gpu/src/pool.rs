@@ -25,12 +25,27 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a texture VRAM block; pieces of more than half of one are not pooled
-/// (with blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a texture VRAM block by default (64 MiB); `VICTORY_TEXTURE_BLOCK_MB`
+/// may set a smaller power of two (16 or 32) on <= 6 GiB GPUs so evicted
+/// textures actually empty blocks and return VRAM to D3D12 instead of leaving
+/// ~680 MiB of fragmented holes.
 const BLOCK: u64 = 64 << 20;
 /// Bytes of a staging upload block (Shared GPU Memory): 16 MiB instead of 64 MiB
 /// so ~48 MiB of live texture uploads pin ~64-96 MiB instead of 384-640 MiB.
 const STAGING_BLOCK: u64 = 16 << 20;
+
+fn texture_block_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        match std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(mb) if mb.is_power_of_two() && (16..=64).contains(&mb) => mb << 20,
+            _ => BLOCK,
+        }
+    })
+}
 /// Blocks with nothing in them that are kept under memory pressure.
 const SPARE: usize = 2;
 /// Empty staging blocks kept under memory pressure (1 = 64 MiB of Shared GPU Memory).
@@ -236,6 +251,14 @@ impl<B: Clone> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, limit }
     }
 
+    /// Resolved bytes per block (`0` means lazy `texture_block_bytes()`).
+    fn bsize(&mut self) -> u64 {
+        if self.block_size == 0 {
+            self.block_size = texture_block_bytes();
+        }
+        self.block_size
+    }
+
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
@@ -252,7 +275,7 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        let bsize = self.block_size;
+        let bsize = self.bsize();
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { bsize } else { bsize / 2 } {
@@ -304,7 +327,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
-        let bsize = self.block_size;
+        let bsize = self.bsize();
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -323,7 +346,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past `limit` (clamped by `self.most`).
     fn rested_with(&mut self, now: u64, limit: usize) {
-        let bsize = self.block_size;
+        let bsize = self.bsize();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -368,7 +391,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, BLOCK, &SPARES));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, 0, &SPARES));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, STAGING_BLOCK, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -381,16 +404,19 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let mut pool = lock(&TEXTURES);
+    let bsize = pool.bsize();
+    (pool.blocks() as u64 * bsize).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [
-        lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20),
-    ]
+    let mut tex = lock(&TEXTURES);
+    let tb = tex.bsize();
+    let tex_mb = tex.blocks() as u64 * (tb >> 20);
+    drop(tex);
+    [tex_mb, lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -539,10 +565,11 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let tex_block = texture_block_bytes();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: tex_block,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -572,7 +599,7 @@ pub(crate) unsafe fn texture(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, tex_block);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
