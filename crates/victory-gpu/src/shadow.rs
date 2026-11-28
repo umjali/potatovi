@@ -5581,13 +5581,38 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     Some(shadow)
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
-#[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+/// Recycled CPU-visible D3D12 buffer for [`exact`]: avoids calling
+/// `CreateCommittedResource` + `MakeResident` ~200x/frame for transient ring views.
+struct ExactBuf {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+}
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+// SAFETY: only accessed under `EXACT`'s mutex; the mapped pointer stays valid
+// while `buffer` is alive and is exclusively owned when `strong_count == 1`.
+unsafe impl Send for ExactBuf {}
+
+struct ExactCache {
+    tick: u64,
+    /// Live entries by `(address, len)` -> `(shadow, last_tick, buffer_cap)`.
+    map: BTreeMap<(u64, u64), (Arc<Shadow>, u64, u64)>,
+    /// Free recycled buffers bucketed by `buffer_cap` (power of two >= 256).
+    pool: BTreeMap<u64, Vec<ExactBuf>>,
+    pool_bytes: u64,
+}
+
+/// Copies of single buffer views' own bytes ([`exact`]), by (start,
+/// bytes), each with the asking that last took it; and the recycled pool.
+static EXACT: Mutex<ExactCache> = Mutex::new(ExactCache {
+    tick: 0,
+    map: BTreeMap::new(),
+    pool: BTreeMap::new(),
+    pool_bytes: 0,
+});
+
+/// Since the last frame line: askings for such copies, new buffers made, and recycled from pool.
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5602,17 +5627,17 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 ///
 /// The copy is brought up to date and written back like any other (a list
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
-/// (start, bytes) for as long as a list or a slot holds it; of the others,
-/// those not asked for lately go once there are many (ring positions
-/// change every frame).
+/// (start, bytes) for as long as a list or a slot holds it; idle ring-buffer
+/// views are recycled by power-of-two capacity into `ExactCache::pool` so
+/// steady-state frames make zero `CreateCommittedResource`/`MakeResident` calls.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for. Sized for multi-frame ring-buffer reuse on NVIDIA
-    /// (256/512 caused ~168 committed buffers/frame -> 347k MakeResident stalls).
-    const MANY: usize = 4096;
-    const LATELY: u64 = 16_384;
-    /// Hard RAM cap for idle exact-view buffers so the cache cannot bloat on 16 GB RAM.
-    const MAX_BYTES: u64 = 64 << 20;
+    /// Evict idle entries frequently enough that ring-buffer buffers flow back
+    /// into `pool` and are immediately reused on subsequent frames.
+    const MANY: usize = 512;
+    const LATELY: u64 = 1024;
+    /// Hard cap on pooled idle buffers (64 MiB total, at most 512 per bucket).
+    const MAX_POOL_BYTES: u64 = 64 << 20;
+    const MAX_PER_BUCKET: usize = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
@@ -5620,33 +5645,54 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+    guard.tick += 1;
+    let now = guard.tick;
+    if let Some((shadow, used, _)) = guard.map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
-        let total_bytes: u64 = map.keys().map(|&(_, l)| l).sum();
-        let over_cap = total_bytes > MAX_BYTES;
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1
-                || crate::host::references(&shadow.buffer) > 1
-                || (!over_cap && *used + LATELY > now)
-        });
+    if guard.map.len() >= MANY {
+        let mut stale: Vec<(u64, u64)> = Vec::new();
+        for (&key, (shadow, used, _)) in &guard.map {
+            if *used + LATELY <= now
+                && Arc::strong_count(shadow) == 1
+                && crate::host::references(&shadow.buffer) == 1
+            {
+                stale.push(key);
+            }
+        }
+        for key in stale {
+            if let Some((shadow, _, cap)) = guard.map.remove(&key) {
+                let bucket_len = guard.pool.get(&cap).map_or(0, Vec::len);
+                if guard.pool_bytes.saturating_add(cap) <= MAX_POOL_BYTES && bucket_len < MAX_PER_BUCKET {
+                    let recycled = ExactBuf {
+                        buffer: shadow.buffer.clone(),
+                        data: shadow.data,
+                        gpu: shadow.gpu,
+                    };
+                    drop(shadow);
+                    guard.pool.entry(cap).or_default().push(recycled);
+                    guard.pool_bytes += cap;
+                }
+            }
+        }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let cap = len.next_multiple_of(256).next_power_of_two().max(256);
+    let (buffer, data, gpu) = if let Some(recycled) = guard.pool.get_mut(&cap).and_then(Vec::pop) {
+        guard.pool_bytes = guard.pool_bytes.saturating_sub(cap);
+        EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        (recycled.buffer, recycled.data, recycled.gpu)
+    } else {
+        let (buffer, data) = host()?.shared_buffer(cap)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+        (buffer, data, gpu)
+    };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    guard.map.insert((address, len), (shadow.clone(), now, cap));
     Some(shadow)
 }
 
@@ -5657,16 +5703,21 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, recycled] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let (kept, pooled, pool_mb) = {
+        let g = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let pooled: usize = g.pool.values().map(Vec::len).sum();
+        (g.map.len(), pooled, g.pool_bytes >> 20)
+    };
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} new made + {:.1} recycled per frame, {kept} kept ({pooled} pooled, {pool_mb} MB)",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        recycled as f64 / frames
     );
 }
 
