@@ -112,8 +112,8 @@ unlit and the sea shows black rectangles near the horizon.
 ```powershell
 copy victory.example.toml victory.toml      # and point game_dir at your copy
 cargo build --locked --release -p victory
-target\release\victory.exe shaders <the game's shader files>
-target\release\victory.exe run <the game's executable> --console series-s --execute
+target\release\PotatoVI.exe shaders <the game's shader files>
+target\release\PotatoVI.exe run <the game's executable> --console series-s --execute
 ```
 
 Settings used for the measurements above: `VICTORY_RT_MISS=1`, `VICTORY_RELAY=2`,

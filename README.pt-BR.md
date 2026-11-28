@@ -112,8 +112,8 @@ sem luz e o mar mostra retângulos pretos perto do horizonte.
 ```powershell
 copy victory.example.toml victory.toml      # e aponte game_dir para a sua cópia
 cargo build --locked --release -p victory
-target\release\victory.exe shaders <os arquivos de shaders do jogo>
-target\release\victory.exe run <o executável do jogo> --console series-s --execute
+target\release\PotatoVI.exe shaders <os arquivos de shaders do jogo>
+target\release\PotatoVI.exe run <o executável do jogo> --console series-s --execute
 ```
 
 Configuração usada nas medições acima: `VICTORY_RT_MISS=1`, `VICTORY_RELAY=2`, `VICTORY_CARD_STEPS=2`,

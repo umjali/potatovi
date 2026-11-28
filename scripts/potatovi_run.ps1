@@ -21,8 +21,8 @@ if ($DelaySeconds -gt 0) {
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ExeDiag  = Join-Path $RepoRoot "target\diag\victory.exe"
-$ExeRel   = Join-Path $RepoRoot "target\release\victory.exe"
+$ExeDiag  = Join-Path $RepoRoot "target\diag\PotatoVI.exe"
+$ExeRel   = Join-Path $RepoRoot "target\release\PotatoVI.exe"
 $Exe      = if ($Profile -eq "diag" -and (Test-Path $ExeDiag)) { $ExeDiag } elseif (Test-Path $ExeRel) { $ExeRel } else { $ExeDiag }
 
 if (-not (Test-Path $Exe)) {
