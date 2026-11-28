@@ -803,7 +803,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -860,29 +860,37 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+#[cfg(windows)]
+type FastViewMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+#[cfg(not(windows))]
+type FastViewMap<K, V> = std::collections::HashMap<K, V>;
+
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: FastViewMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: FastViewMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(Views {
+        list: Vec::new(),
+        index: FastViewMap::default(),
+        by_resource: std::collections::BTreeMap::new(),
+        free: Vec::new(),
+        shapes: Vec::new(),
+        shape_index: FastViewMap::default(),
+    })
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1036,6 +1044,46 @@ impl Views {
     }
 }
 
+const TLS_SHAPE_SLOTS: usize = 4096;
+
+thread_local! {
+    /// Append-only per-thread cache of `Shape -> shape_id` (shapes are never
+    /// removed or mutated), eliminating global `VIEWS` lock reads on hot
+    /// `Placed` view writes.
+    static TLS_SHAPE_IDS: std::cell::RefCell<FastViewMap<Shape, u32>> =
+        std::cell::RefCell::new(FastViewMap::default());
+    /// Append-only per-thread direct-mapped cache of `shape_id -> Shape`,
+    /// making `view_at` lock-free on the hot `PLACED` path.
+    static TLS_SHAPES: std::cell::RefCell<Box<[Option<(u32, Shape)>; TLS_SHAPE_SLOTS]>> =
+        std::cell::RefCell::new(vec![None; TLS_SHAPE_SLOTS].into_boxed_slice().try_into().ok().unwrap());
+}
+
+fn placed_of_cached(i: u32, generation: u32) -> Option<View> {
+    let p = payload(i, generation);
+    let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape_id = (p >> PLACED_ADDRESS_BITS) as u32;
+    let slot = (shape_id as usize) & (TLS_SHAPE_SLOTS - 1);
+    let cached = TLS_SHAPES.with(|c| {
+        let arr = c.borrow();
+        arr[slot].and_then(|(id, s)| (id == shape_id).then_some(s))
+    });
+    let (unordered, resource, rest) = match cached {
+        Some(s) => s,
+        None => {
+            let s = *views_read().shapes.get(shape_id as usize)?;
+            TLS_SHAPES.with(|c| {
+                c.borrow_mut()[slot] = Some((shape_id, s));
+            });
+            s
+        }
+    };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
+
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
@@ -1051,10 +1099,20 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    // Check lock-free append-only TLS cache first.
+                    let tls_hit = TLS_SHAPE_IDS.with(|c| c.borrow().get(&shape).copied());
+                    let shape_id = tls_hit.or_else(|| {
+                        // Drop read guard BEFORE acquiring write lock (avoid same-thread RwLock deadlock!).
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let found = known.or_else(|| views_write().shape(shape));
+                        if let Some(id) = found {
+                            TLS_SHAPE_IDS.with(|c| {
+                                c.borrow_mut().insert(shape, id);
+                            });
+                        }
+                        found
+                    });
+                    if let Some(shape) = shape_id {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1277,7 +1335,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_of_cached(i, generation),
         _ => None,
     }
 }

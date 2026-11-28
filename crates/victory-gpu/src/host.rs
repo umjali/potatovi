@@ -528,17 +528,48 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
-/// [`retire`] for a resource.
+thread_local! {
+    static RETIRE_TLS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const RETIRE_TLS_BATCH: usize = 64;
+
+/// Flushes any per-thread batched retired resources into the shared `RETIRED`
+/// queue in a single lock acquisition.
+pub(crate) fn flush_retired_tls() {
+    RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        if buf.is_empty() {
+            return;
+        }
+        let queued = crate::queue::queued();
+        let started = STARTED.load(Ordering::Acquire) + queued;
+        let n = buf.len() as u64;
+        if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+            RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+            buf.clear();
+            return;
+        }
+        RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+        let mut r = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        r.reserve(buf.len());
+        for obj in buf.drain(..) {
+            r.push_back((started, Retired::Resource(obj)));
+        }
+    });
+}
+
+/// [`retire`] for a resource, batched per thread to avoid taking the global
+/// `RETIRED` lock on every dynamic descriptor slot.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    let flush = RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        buf.push(object);
+        buf.len() >= RETIRE_TLS_BATCH
+    });
+    if flush {
+        flush_retired_tls();
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -576,7 +607,7 @@ fn bury_now(finished: u64) {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    if !bury_async() || low_host_ram() {
+    if !bury_async() {
         bury_now(finished);
         return;
     }
@@ -586,7 +617,11 @@ fn bury(finished: u64) {
     TARGET.fetch_max(finished, Ordering::Release);
     let now = now_ms();
     let last = LAST_WAKE.load(Ordering::Relaxed);
-    if now < last + 100
+    // When host RAM is tight (e.g. 16 GB Windows standby cache), wake the
+    // background `victory-bury` worker immediately instead of blocking the
+    // critical relay thread for 40+ ms with synchronous `bury_now`.
+    let interval = if low_host_ram() { 16 } else { 100 };
+    if now < last + interval
         || LAST_WAKE
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
