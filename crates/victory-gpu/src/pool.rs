@@ -522,15 +522,32 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
+/// Private-data key attached to every pooled (placed) texture.
+const POOLED_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed in a pooled heap (and thus may alias a freed
+/// piece requiring an aliasing barrier before its first upload). Textures
+/// that fell back to `CreateCommittedResource` (e.g. > `VICTORY_TEXTURE_BLOCK_MB`
+/// on Series X) return `false` — D3D12 forbids aliasing barriers on committed
+/// resources (error 528 / `E_INVALIDARG` on `Close`).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: querying presence of our private-data key with a null output
+    // pointer neither writes memory nor increments the stored COM refcount.
+    unsafe { texture.GetPrivateData(&POOLED_KEY, &mut size, None).is_ok() }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if texture.SetPrivateDataInterface(&POOLED_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
@@ -764,5 +781,45 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// Only placed pooled textures report `is_pooled == true`; committed
+    /// fallback textures (such as >16 MiB textures on Series X) return `false`
+    /// so we never emit an illegal D3D12 aliasing barrier on them.
+    #[test]
+    fn is_pooled_distinguishes_placed_and_committed_textures() {
+        let Some(host) = crate::host::host() else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: valid descriptions on live host device.
+        let Some(pooled) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else {
+            return;
+        };
+        assert!(is_pooled(&pooled), "placed pooled texture must report is_pooled=true");
+        let mut committed: Option<ID3D12Resource> = None;
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        // SAFETY: plain committed resource creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut committed,
+                )
+                .unwrap();
+        }
+        let committed = committed.unwrap();
+        assert!(!is_pooled(&committed), "committed texture must report is_pooled=false");
     }
 }
