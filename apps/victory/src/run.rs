@@ -5,6 +5,10 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(any(windows, test))]
+#[path = "native_1440p.rs"]
+mod native_1440p;
+
+#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
 #[cfg(any(windows, test))]
@@ -53,15 +57,106 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // NVIDIA DLSS Super Resolution (`VICTORY_DLSS=1`, `VICTORY_DLSS_MODE`):
+    // Streamline loads before the title or host GPU and fails soft; when ready,
+    // the title's FidelityFX upscaler path is patched in (even on Series X) and
+    // intercepted by `fidelityfx::Interpose` to run DLSS on Tensor Cores.
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    asked.series_s = matches!(console, Console::SeriesS);
+    let available = victory_hle::streamline::init(&asked);
+    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    if asked.any() || fsr_path {
+        println!(
+            "upscaling      DLSS {}, frame generation {}{}",
+            if available.dlss {
+                "on"
+            } else if asked.dlss {
+                "asked, not available"
+            } else {
+                "off"
+            },
+            if available.framegen {
+                "on"
+            } else if asked.framegen {
+                "asked, not available"
+            } else {
+                "off"
+            },
+            upscaler
+                .map(|m| format!(", scene at {} ({})", m.name(), m.scale()))
+                .unwrap_or_default()
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    let seriesx_1080p = matches!(console, Console::SeriesX)
+        && std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1");
+    // The title's Series X scene and upscaler output stay 2560x1440 whatever
+    // SDR mode it is given: `VICTORY_SERIESX_1440P=1` gives it a 1440p SDR
+    // mode too, so the interface is laid out at the size it is shown at
+    // (with a 1080p mode it is laid out for 1440p and drawn off-centre).
+    let seriesx_1440p = matches!(console, Console::SeriesX)
+        && std::env::var("VICTORY_SERIESX_1440P").as_deref() == Ok("1");
+    let images = if seriesx_1440p || seriesx_1080p {
+        let (want_w, want_h) = if seriesx_1440p { (native_1440p::WIDTH, native_1440p::HEIGHT) } else { (1920, 1080) };
+        let (ow, oh) = native_1440p::prepare_output(&mut prepared, want_w, want_h)?;
+        // SAFETY: single-threaded startup before any title or GPU thread exists.
+        unsafe {
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}"));
+        }
+        if let Some(mode) = upscaler {
+            match native_1440p::prepare_upscaler(&mut prepared, mode) {
+                Ok(()) => {
+                    unsafe {
+                        std::env::set_var("VICTORY_OWN_UPSCALER", "0");
+                        std::env::remove_var("VICTORY_RENDER_SCALE");
+                    }
+                    let [rw, rh] = mode.render_size([ow, oh]);
+                    println!(
+                        "display        {ow}x{oh} SDR (Series X), scene {rw}x{rh} -> {ow}x{oh} via DLSS ({})",
+                        mode.name()
+                    );
+                    cfg.cache_subdir(&format!("images/native-{oh}p-upscaler-{}-sdr", mode.name()))?
+                }
+                Err(e) => {
+                    println!("upscaling      FidelityFX path was not patched in: {e:#}");
+                    cfg.cache_subdir(&format!("images/native-{oh}p-sdr"))?
+                }
+            }
+        } else {
+            println!("display        {ow}x{oh} SDR (Series X)");
+            cfg.cache_subdir(&format!("images/native-{oh}p-sdr"))?
+        }
+    } else if let Some(mode) = upscaler {
+        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+            Ok(()) => {
+                // SAFETY: single-threaded startup before any title or GPU thread exists.
+                unsafe {
+                    std::env::set_var("VICTORY_OWN_UPSCALER", "0");
+                    std::env::remove_var("VICTORY_RENDER_SCALE");
+                }
+                println!(
+                    "display        output through FidelityFX->DLSS path ({}, scale {:.4})",
+                    mode.name(),
+                    mode.scale()
+                );
+                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+            }
+            Err(e) => {
+                println!("upscaling      FidelityFX path was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
+    } else {
+        cfg.cache_subdir("images")?
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -162,7 +257,8 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

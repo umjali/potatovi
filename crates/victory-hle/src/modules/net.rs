@@ -128,12 +128,24 @@ fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
     }
 }
 
+/// `VICTORY_NO_LOOPBACK=1` refuses even loopback sockets and HTTP connections.
+fn allow_loopback() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        !std::env::var("VICTORY_NO_LOOPBACK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
 fn loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+    allow_loopback() && ip.to_canonical().is_loopback()
 }
 
 /// `localhost` or a loopback literal (bracketed IPv6 too).
 fn loopback_name(name: &str) -> bool {
+    if !allow_loopback() {
+        return false;
+    }
     let bare = name.trim_start_matches('[').trim_end_matches(']');
     bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
 }
