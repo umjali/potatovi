@@ -113,23 +113,63 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse as a pad (`VICTORY_MOUSE_LOOK=1`): its movement on the
+    /// right stick, its buttons on the triggers. Nothing by default.
+    fn mouse(&mut self) -> PadState {
+        PadState::default()
+    }
+}
+
+/// Vehicle mode for the keyboard ([`fallback`]): flips when `y` (enter or
+/// leave a vehicle) or `v` (by hand) goes down. Off unless
+/// `VICTORY_MOUSE_LOOK=1` (the PC keys), so the stand-in pad is as before
+/// without it.
+fn vehicle_mode(y: bool, v: bool) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static ON: AtomicBool = AtomicBool::new(false);
+    static Y: AtomicBool = AtomicBool::new(false);
+    static V: AtomicBool = AtomicBool::new(false);
+    if !mouse_look() {
+        return false;
+    }
+    let pressed = (y && !Y.swap(y, Ordering::Relaxed)) | (v && !V.swap(v, Ordering::Relaxed));
+    Y.store(y, Ordering::Relaxed);
+    V.store(v, Ordering::Relaxed);
+    if pressed {
+        ON.fetch_xor(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
+    let on = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
+    // PC keys (2026-11-27, as the user plays): Left Shift runs (the left
+    // stick pressed), Space jumps (A), Left Ctrl crouches (B), Caps Lock
+    // focuses (both sticks pressed, L3 + R3). Q and E are LB and RB (the
+    // table).
+    let shift = [(0xA0, LEFT_STICK), (0x20, A), (0xA2, B), (0x14, LEFT_STICK | RIGHT_STICK)]
+        .iter()
+        .filter(|(vk, _)| on(*vk) != 0.0)
+        .fold(0, |all, (_, bit)| all | bit);
+    // Driving: the title takes the throttle from the triggers, not the
+    // stick. Y (enter/leave a vehicle) turns vehicle mode on and off, V turns
+    // it over by hand when the two disagree; in it W is the right trigger
+    // (throttle) and S the left (brake, reverse). On foot W/S stay the stick.
+    let driving = vehicle_mode(on(b'Y') != 0.0, on(b'V') != 0.0);
+    let (throttle, brake) = if driving { (on(b'W'), on(b'S')) } else { (0.0, 0.0) };
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+            .fold(shift, |all, (_, bit)| all | bit),
+        left_trigger: on(b'Z').max(brake),
+        right_trigger: on(b'C').max(throttle),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -159,6 +199,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
+/// Whether the mouse plays (`VICTORY_MOUSE_LOOK=1`): camera/aim on its
+/// movement, shoot/hit and aim on its buttons, the cursor hidden and held in
+/// the window while it has focus.
+pub(crate) fn mouse_look() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_LOOK").is_some_and(|v| v == "1"));
+    *ON
+}
+
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
@@ -430,12 +478,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -481,9 +529,12 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The keyboard's stand-in pad, with the mouse on it.
+        let fallback = |keys: &[KeyState]| merged(fallback(keys), mouse);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1131,8 +1182,9 @@ mod host {
         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
         XInputSetState,
     };
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1177,6 +1229,37 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The cursor was put at the window's middle at the last poll.
+        centered: bool,
+        /// The right stick the mouse gave, smoothed (x, y).
+        look: (f32, f32),
+    }
+
+    /// How far a pixel of mouse movement in one poll (8 ms) pushes the right
+    /// stick (`VICTORY_MOUSE_SENS`, default 0.05: 20 pixels a poll is all the
+    /// way).
+    fn mouse_sens() -> f32 {
+        static SENS: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_SENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.05)
+        });
+        *SENS
+    }
+
+    /// What the left button presses (`VICTORY_MOUSE_LEFT`): `rt` (default,
+    /// the right trigger: shoot, and hit when unarmed), `b`, or `rt+b`.
+    fn mouse_left() -> (bool, bool) {
+        static LEFT: LazyLock<(bool, bool)> = LazyLock::new(|| {
+            match std::env::var("VICTORY_MOUSE_LEFT").unwrap_or_default().trim() {
+                "b" => (false, true),
+                "rt+b" | "b+rt" => (true, true),
+                _ => (true, false),
+            }
+        });
+        *LEFT
     }
 
     impl Source for Host {
@@ -1197,16 +1280,8 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
-            }
-            if slot == 0 {
-                for vk in from_file() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
@@ -1216,15 +1291,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
-            for vk in from_file() {
-                if !down.contains(&vk) {
-                    down.push(vk);
-                }
-            }
             if focused() && !victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1255,6 +1322,58 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+
+        /// While the title's window has focus: the cursor is held at the
+        /// window's middle and how far it moved since the last poll is the
+        /// right stick (camera and aim); the left button is the right
+        /// trigger (shoot/hit), the right button the left trigger (aim, lock
+        /// on). Off without `VICTORY_MOUSE_LOOK=1`, and without focus (the
+        /// cursor is free again).
+        fn mouse(&mut self) -> PadState {
+            if !super::mouse_look()
+                || !focused()
+                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.centered = false;
+                self.look = (0.0, 0.0);
+                return PadState::default();
+            }
+            let mut rect = RECT::default();
+            let mut at = POINT::default();
+            // SAFETY: plain queries and a cursor move; out pointers are ours.
+            let (cx, cy, x, y) = unsafe {
+                GetWindowRect(GetForegroundWindow(), &mut rect);
+                GetCursorPos(&mut at);
+                let (cx, cy) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                SetCursorPos(cx, cy);
+                (cx, cy, at.x, at.y)
+            };
+            let (dx, dy) = if self.centered { (x - cx, y - cy) } else { (0, 0) };
+            self.centered = true;
+            let sens = mouse_sens();
+            let target = (
+                (dx as f32 * sens).clamp(-1.0, 1.0),
+                (-(dy as f32) * sens).clamp(-1.0, 1.0),
+            );
+            // A little smoothing: polls see the mouse in uneven steps.
+            let ease = |was: f32, now: f32| {
+                let v = was * 0.35 + now * 0.65;
+                if v.abs() < 0.01 { 0.0 } else { v }
+            };
+            self.look = (ease(self.look.0, target.0), ease(self.look.1, target.1));
+            // SAFETY: plain queries.
+            let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            let (left, right) = (held(0x01), held(0x02));
+            let (left_rt, left_b) = mouse_left();
+            PadState {
+                buttons: if left && left_b { B } else { 0 },
+                left_trigger: if right { 1.0 } else { 0.0 },
+                right_trigger: if left && left_rt { 1.0 } else { 0.0 },
+                right_x: self.look.0,
+                right_y: self.look.1,
+                ..Default::default()
+            }
+        }
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1262,7 +1381,6 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1297,60 +1415,6 @@ mod host {
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect()
-    }
-
-    /// A key named ([`key_code`]) in the file `VICTORY_KEYS_FILE` names is
-    /// held for 0.2 s, with or without focus, and the file is removed: a
-    /// tool that drives the title's menus (its terms, its account screen)
-    /// while another window has the focus writes it, instead of a key press
-    /// the title only sees in the foreground. Unset: nothing is read.
-    fn from_file() -> Vec<u8> {
-        static PATH: LazyLock<Option<std::path::PathBuf>> =
-            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(Into::into));
-        /// The key held now and until when; when the file was last looked at.
-        static HELD: Mutex<(Option<(u8, Instant)>, Option<Instant>)> = Mutex::new((None, None));
-        let Some(path) = PATH.as_ref() else {
-            return Vec::new();
-        };
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if let Some((vk, until)) = held.0 {
-            if now < until {
-                return vec![vk];
-            }
-            held.0 = None;
-        }
-        // Looked at ten times a second at most: the title asks every frame.
-        if held.1.is_some_and(|last| now.duration_since(last) < Duration::from_millis(100)) {
-            return Vec::new();
-        }
-        held.1 = Some(now);
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        let _ = std::fs::remove_file(path);
-        let Some(vk) = key_code(text.trim()) else {
-            return Vec::new();
-        };
-        held.0 = Some((vk, now + Duration::from_millis(200)));
-        vec![vk]
-    }
-
-    /// The virtual key of a key's name in [`from_file`]: a letter, a digit, or
-    /// `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
-    fn key_code(key: &str) -> Option<u8> {
-        Some(match key {
-            "Enter" => 0x0D,
-            "Esc" => 0x1B,
-            "Tab" => 0x09,
-            "Back" => 0x08,
-            "Up" => 0x26,
-            "Down" => 0x28,
-            "Left" => 0x25,
-            "Right" => 0x27,
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
-            _ => return None,
-        })
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

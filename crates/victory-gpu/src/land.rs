@@ -646,6 +646,33 @@ unsafe fn piece_at(
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
     }
+    // Landing on demand (`crate::ondemand`): through our view, of a copy in
+    // the card's memory (`take`), only the CPU's side takes the card's
+    // bytes; the runs that changed wait for the block to be touched.
+    if beside.is_some() && take && !copy.is_null() && crate::ondemand::on() {
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for_pages(title, parts, |from, n| {
+            count(stat::PAGES, 1);
+            // SAFETY: the caller's: `now` and `held` hold the part.
+            unsafe {
+                into_held(now.add(from), held.add(from), n, &mut |at, len| {
+                    runs.push((title + from + at, len, held as usize + from + at))
+                })
+            };
+        });
+        let bytes: usize = runs.iter().map(|r| r.1).sum();
+        if !runs.is_empty() {
+            // SAFETY: `copy` is a copy held by an `Arc` (the relay lands
+            // through `Arc<Shadow>`s, `Shadow::land_card`): one more owner.
+            let copy = unsafe {
+                std::sync::Arc::increment_strong_count(copy);
+                std::sync::Arc::from_raw(copy)
+            };
+            crate::ondemand::defer(title / BLOCK, &runs, &copy);
+        }
+        // (`reading`, held until here, goes with the return.)
+        return bytes as u64;
+    }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
@@ -713,6 +740,38 @@ unsafe fn piece_at(
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title
 /// memory end: offset and bytes.
+/// Landing on demand: copies the dwords of `now` that differ from `held`
+/// into `held` (`n` bytes; a tail shorter than a dword byte by byte), and
+/// tells `run` each stretch that changed (offset, bytes).
+///
+/// # Safety
+/// `now` and `held` hold `n` bytes; nothing else writes `held` there.
+unsafe fn into_held(now: *const u8, held: *mut u8, n: usize, run: &mut dyn FnMut(usize, usize)) {
+    let mut open: Option<usize> = None;
+    let mut i = 0;
+    while i < n {
+        let w = if i + 4 <= n { 4 } else { n - i };
+        let differs = if w == 4 {
+            // SAFETY: as below.
+            unsafe { now.add(i).cast::<u32>().read_unaligned() != held.add(i).cast::<u32>().read_unaligned() }
+        } else {
+            // SAFETY: the caller's, `i + w <= n`.
+            unsafe { (0..w).any(|k| *now.add(i + k) != *held.add(i + k)) }
+        };
+        if differs {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(now.add(i), held.add(i), w) };
+            open.get_or_insert(i);
+        } else if let Some(from) = open.take() {
+            run(from, i - from);
+        }
+        i += w;
+    }
+    if let Some(from) = open {
+        run(from, n - from);
+    }
+}
+
 fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {
     for &(from, to) in parts {
         let mut at = from;

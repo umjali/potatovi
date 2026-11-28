@@ -68,6 +68,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LOW_DRAW_DISTANCE", label: "LOW DRAW DISTANCE", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MB", label: "GPU BUFFER CACHE", values: &[("384", "384 MB (6GB)"), ("512", "512 MB"), ("640", "640 MB"), ("768", "768 MB")], live: false },
     Item { var: "VICTORY_RT_MISS", label: "SKIP RAY TRACING", values: ON_OFF, live: false },
+    Item { var: "VICTORY_LAND_ON_DEMAND", label: "LAND ON DEMAND", values: ON_OFF, live: false },
+    Item { var: "VICTORY_MOUSE_LOOK", label: "MOUSE CAMERA LOOK", values: ON_OFF, live: false },
     Item { var: "VICTORY_AUTO_WARM", label: "AUTO WARM ON BOOT", values: ON_OFF, live: false },
     Item { var: "VICTORY_D3D12_DRED", label: "DRED CRASH TRACE", values: &[("light", "LIGHT"), ("0", "OFF")], live: false },
 ];

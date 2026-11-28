@@ -272,6 +272,13 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // With the mouse playing (`VICTORY_MOUSE_LOOK=1`) no cursor over the
+    // picture: it is held at the window's middle (`gameinput`).
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT && super::gameinput::mouse_look() {
+        // SAFETY: no cursor, on the thread that owns the window.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
