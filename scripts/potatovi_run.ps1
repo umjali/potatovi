@@ -5,7 +5,7 @@
 # ============================================================================
 param(
     [string]$Game = "",
-    [ValidateSet("", "low", "mid", "high", "visual", "baseline", "diag")]
+    [ValidateSet("", "low", "mid", "high", "visual", "baseline", "diag", "potato")]
     [string]$Profile = "",
     [ValidateSet("", "series-x", "series-s")]
     [string]$Console = "",
@@ -166,7 +166,7 @@ function Set-NvidiaCoreFlags {
     }
 }
 
-if ($EffectiveProfile -eq "low") {
+if ($EffectiveProfile -eq "low" -or $EffectiveProfile -eq "potato") {
     Set-NvidiaCoreFlags
     $env:VICTORY_DISPLAY_MODE         = if ($DisplayMode) { $DisplayMode } else { "1920x1080" }
     $env:VICTORY_RENDER_SCALE         = "0.5"
@@ -201,6 +201,17 @@ foreach ($k in $Saved.Keys) {
 }
 
 $env:VICTORY_NO_LOOPBACK = "1"
+if ($EffectiveProfile -eq "potato") {
+    $env:VICTORY_DLSS_MODE            = "ultraperformance"
+    $env:VICTORY_MAX_TEX_DIM          = "256"
+    $env:VICTORY_LOD_BIAS             = "4.0"
+    $env:VICTORY_LOW_DRAW_DISTANCE    = "1"
+    $env:VICTORY_AMBIENT              = "constant:0.15"
+    $env:VICTORY_AMBIENT_SPECULAR     = "0"
+    $env:VICTORY_AMBIENT_AIR          = "0"
+    $env:VICTORY_TEXTURE_ROOM_PERCENT = "94"
+    $env:VICTORY_KEEP_SHOWN           = "2"
+}
 if ($env:VICTORY_DISPLAY_MODE -eq "1920x1080") {
     # Caps both >1080p SDR modes (0x0615c0f0 1440p and 0x0615c100 4K) on both
     # Series X and Series S so the title outputs true 1920x1080 SDR and DLSS
