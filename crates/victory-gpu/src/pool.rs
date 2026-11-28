@@ -409,6 +409,12 @@ pub(crate) fn texture_room() -> u64 {
     (pool.blocks() as u64 * bsize).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Bytes of the card's memory in texture blocks.
+pub(crate) fn texture_blocks_total_bytes() -> u64 {
+    let mut tex = lock(&TEXTURES);
+    tex.blocks() as u64 * tex.bsize()
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
