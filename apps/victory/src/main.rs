@@ -20,6 +20,18 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// Signal NVIDIA Optimus and AMD Switchable Graphics drivers to prefer the
+// discrete GPU automatically regardless of the executable name (`PotatoVI.exe`).
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 #[derive(Parser)]
 #[command(
     name = "victory",
