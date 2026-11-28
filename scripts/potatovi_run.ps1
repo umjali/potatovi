@@ -23,7 +23,7 @@ if ($DelaySeconds -gt 0) {
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExeDiag  = Join-Path $RepoRoot "target\diag\victory.exe"
 $ExeRel   = Join-Path $RepoRoot "target\release\victory.exe"
-$Exe      = if (Test-Path $ExeDiag) { $ExeDiag } else { $ExeRel }
+$Exe      = if ($Profile -eq "diag" -and (Test-Path $ExeDiag)) { $ExeDiag } elseif (Test-Path $ExeRel) { $ExeRel } else { $ExeDiag }
 
 if (-not (Test-Path $Exe)) {
     Write-Error "Binary not found at $Exe. Build it first with: cargo build --profile diag -p victory --features diagnostics"
@@ -136,7 +136,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_AMBIENT_SPECULAR         = "1"
     $env:VICTORY_AMBIENT_AIR              = "1.5"
     $env:VICTORY_PIPELINE_BOOK            = "1"
-    $env:VICTORY_CARD_AWAKE               = "0"
+    $env:VICTORY_CARD_AWAKE               = "1"
     $env:VICTORY_TEXTURE_NO_WAIT          = "1"
     $env:VICTORY_TEXTURE_SHORT_HOLD       = "1"
     $env:VICTORY_JOIN_COPIES              = "1"
@@ -162,7 +162,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_UPLOAD_AHEAD             = "1"
     if ($env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
         $env:VICTORY_DLSS                 = "1"
-        $env:VICTORY_DLSS_MODE            = "ultraperformance"
+        $env:VICTORY_DLSS_MODE            = "performance"
     }
 }
 
@@ -202,7 +202,11 @@ foreach ($k in $Saved.Keys) {
 
 $env:VICTORY_NO_LOOPBACK = "1"
 if ($EffectiveConsole -eq "series-x" -and $env:VICTORY_DISPLAY_MODE -eq "1920x1080") {
-    $env:VICTORY_SERIESX_1080P = "1"
+    # The title's Series X scene/output is 2560x1440: a matching SDR mode keeps
+    # the interface centred (a 1080p mode draws it off-centre). The window is
+    # fitted to the screen either way.
+    $env:VICTORY_SERIESX_1440P = "1"
+    $env:VICTORY_DISPLAY_MODE  = "2560x1440"
 }
 if ($env:VICTORY_DLSS -eq "1" -and $env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
     $env:VICTORY_OWN_UPSCALER = "0"
