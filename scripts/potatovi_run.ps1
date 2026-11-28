@@ -122,6 +122,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_RT_MISS                  = "1"
     $env:VICTORY_SKIP_RT_SHADOW           = "1"
     $env:VICTORY_SKIP_FX                  = "1"
+    $env:VICTORY_STRIP_PASSES             = "mirror,shadows,vfx,puddle,trail,hair,fx"
     $env:VICTORY_FILL_TITLE               = "1"
     $env:VICTORY_LATE_WAIT_LISTS          = "512"
     $env:VICTORY_CARD_STEPS               = "2"

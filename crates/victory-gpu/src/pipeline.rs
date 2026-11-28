@@ -332,6 +332,18 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::ShadowMask
     } else if has(b"slod") || has(b"SLOD") || has(b"tree_imposter") || has(b"TreeImposter") || has(b"grass") || has(b"Grass") {
         RayOnly::LowDrawDistance
+    } else if has(b"MirrorReflection") || has(b"PS_MirrorPed") {
+        RayOnly::StripMirror
+    } else if has(b"CascadeShadows") {
+        RayOnly::StripShadows
+    } else if has(b"VfxVBuffer") {
+        RayOnly::StripVfx
+    } else if has(b"PuddleDetect") {
+        RayOnly::StripPuddle
+    } else if has(b"TrailmapDeformData") {
+        RayOnly::StripTrail
+    } else if has(b"CS_InterpolateStrands") {
+        RayOnly::StripHair
     } else if has(b"CS_RayMiss_Volumetrics")
         || has(b"CS_AccumulateLocalLightInscatteringVolume")
         || has(b"VolumetricCloud")
@@ -348,9 +360,9 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
     }
 }
 
-/// What a compute pipeline does only for rays ([`for_rays`]), distant
-/// foliage/SLOD culling (`VICTORY_LOW_DRAW_DISTANCE=1`), or heavy optional
-/// post/volumetric effects (`VICTORY_SKIP_FX=1`).
+/// What a pipeline does only for rays ([`for_rays`]), distant foliage/SLOD
+/// (`VICTORY_LOW_DRAW_DISTANCE=1`), or heavy optional/secondary RAGE passes
+/// stripped via `VICTORY_STRIP_PASSES` (`mirror,shadows,vfx,puddle,trail,hair,fx` or `all`).
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RayOnly {
@@ -362,6 +374,12 @@ enum RayOnly {
     ShadowMask,
     LowDrawDistance,
     OptionalFx,
+    StripMirror,
+    StripShadows,
+    StripVfx,
+    StripPuddle,
+    StripTrail,
+    StripHair,
 }
 
 #[cfg(all(test, windows))]
@@ -395,6 +413,27 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
     static SHADOW: OnceLock<bool> = OnceLock::new();
     static LOW_DD: OnceLock<bool> = OnceLock::new();
     static SKIP_FX: OnceLock<bool> = OnceLock::new();
+    static STRIP_MASK: OnceLock<u32> = OnceLock::new();
+    let strip = || {
+        *STRIP_MASK.get_or_init(|| {
+            let val = std::env::var("VICTORY_STRIP_PASSES").unwrap_or_default();
+            let mut mask = 0u32;
+            for tok in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                match tok.as_str() {
+                    "all" => mask |= 0b0111_1111,
+                    "mirror" => mask |= 1 << 0,
+                    "shadows" => mask |= 1 << 1,
+                    "vfx" => mask |= 1 << 2,
+                    "puddle" => mask |= 1 << 3,
+                    "trail" => mask |= 1 << 4,
+                    "hair" => mask |= 1 << 5,
+                    "fx" => mask |= 1 << 6,
+                    _ => {}
+                }
+            }
+            mask
+        })
+    };
     match kind {
         RayOnly::No => false,
         RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
@@ -408,9 +447,16 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
         RayOnly::LowDrawDistance => *LOW_DD.get_or_init(|| {
             std::env::var_os("VICTORY_LOW_DRAW_DISTANCE").is_some_and(|v| v == "1")
         }),
-        RayOnly::OptionalFx => *SKIP_FX.get_or_init(|| {
-            std::env::var_os("VICTORY_SKIP_FX").is_some_and(|v| v == "1")
-        }),
+        RayOnly::OptionalFx => {
+            *SKIP_FX.get_or_init(|| std::env::var_os("VICTORY_SKIP_FX").is_some_and(|v| v == "1"))
+                || (strip() & (1 << 6) != 0)
+        }
+        RayOnly::StripMirror => strip() & (1 << 0) != 0,
+        RayOnly::StripShadows => strip() & (1 << 1) != 0,
+        RayOnly::StripVfx => strip() & (1 << 2) != 0,
+        RayOnly::StripPuddle => strip() & (1 << 3) != 0,
+        RayOnly::StripTrail => strip() & (1 << 4) != 0,
+        RayOnly::StripHair => strip() & (1 << 5) != 0,
     }
 }
 
@@ -594,7 +640,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if is_rt_only_skipped(p.rt_only) {
+        return None;
+    }
+    make::ready(&p.host)
 }
 
 /// Host pipelines queued and not made yet.
@@ -727,8 +777,24 @@ fn hand_out(
     #[cfg(windows)]
     let rt_only = shaders
         .iter()
-        .filter(|s| s.stage == "compute")
-        .map(|s| for_rays(&s.container))
+        .map(|s| {
+            let k = for_rays(&s.container);
+            // Ray-only compute tags apply to compute stages; `Strip*` / `OptionalFx`
+            // apply to both graphics and compute pipelines.
+            match k {
+                RayOnly::Skin
+                | RayOnly::Resolve
+                | RayOnly::Activate
+                | RayOnly::Trace
+                | RayOnly::ShadowMask
+                | RayOnly::LowDrawDistance
+                    if s.stage != "compute" =>
+                {
+                    RayOnly::No
+                }
+                other => other,
+            }
+        })
         .find(|k| *k != RayOnly::No)
         .unwrap_or(RayOnly::No);
     #[cfg(windows)]
