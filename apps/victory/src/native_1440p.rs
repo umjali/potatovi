@@ -26,6 +26,9 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
+/// The 2560x1440@60 Series X SDR mode right before the 4K entry (`SDR_MODE`).
+/// Capping both higher SDR entries makes true 1920x1080 selectable on Series X.
+const SDR_MODE_1440P: u32 = 0x0615_c0f0;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
@@ -51,6 +54,19 @@ pub(super) fn prepare_output(image: &mut PreparedImage, width: u32, height: u32)
     ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
     mode[..4].copy_from_slice(&width.to_le_bytes());
     mode[4..8].copy_from_slice(&height.to_le_bytes());
+
+    if width < WIDTH || height < HEIGHT {
+        let mode_1440 = field::<16>(image, SDR_MODE_1440P)?;
+        let actual = [
+            u32::from_le_bytes(mode_1440[0..4].try_into().unwrap()),
+            u32::from_le_bytes(mode_1440[4..8].try_into().unwrap()),
+            u32::from_le_bytes(mode_1440[8..12].try_into().unwrap()),
+            u32::from_le_bytes(mode_1440[12..16].try_into().unwrap()),
+        ];
+        ensure!(actual == [WIDTH, HEIGHT, 60, 1], "unexpected Series X 1440p SDR mode");
+        mode_1440[..4].copy_from_slice(&width.to_le_bytes());
+        mode_1440[4..8].copy_from_slice(&height.to_le_bytes());
+    }
 
     // For 1440p, tighten the two-buffer scanout reservation to match 1440p;
     // for smaller outputs (e.g. 1920x1080), keep the stock 64 MiB reservation

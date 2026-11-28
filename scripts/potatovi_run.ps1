@@ -202,11 +202,10 @@ foreach ($k in $Saved.Keys) {
 
 $env:VICTORY_NO_LOOPBACK = "1"
 if ($EffectiveConsole -eq "series-x" -and $env:VICTORY_DISPLAY_MODE -eq "1920x1080") {
-    # The title's Series X scene/output is 2560x1440: a matching SDR mode keeps
-    # the interface centred (a 1080p mode draws it off-centre). The window is
-    # fitted to the screen either way.
-    $env:VICTORY_SERIESX_1440P = "1"
-    $env:VICTORY_DISPLAY_MODE  = "2560x1440"
+    # Caps both Series X >1080p SDR modes (0x0615c0f0 1440p and 0x0615c100 4K)
+    # so Series X natively selects true 1920x1080 SDR (centred UI + 1080p RTs + DLSS -> 1080p).
+    $env:VICTORY_SERIESX_1080P = "1"
+    Remove-Item "Env:VICTORY_SERIESX_1440P" -ErrorAction SilentlyContinue
 }
 if ($env:VICTORY_DLSS -eq "1" -and $env:VICTORY_STREAMLINE_DIR -and (Test-Path (Join-Path $env:VICTORY_STREAMLINE_DIR "sl.interposer.dll"))) {
     $env:VICTORY_OWN_UPSCALER = "0"
