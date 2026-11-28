@@ -497,11 +497,15 @@ impl Menu {
             return;
         }
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let mut cmd = std::process::Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
             .arg(play_path)
             .args(["-DelaySeconds", "2", "-Hidden"])
-            .creation_flags(CREATE_NO_WINDOW);
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         match cmd.spawn() {
             Ok(_) => {
                 tracing::info!(launcher = %play_path.display(), "settings menu: restarting PotatoVI");

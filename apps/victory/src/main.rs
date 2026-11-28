@@ -20,6 +20,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// Multi-threaded mimalloc cuts allocator contention across descriptor/translation workers.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Signal NVIDIA Optimus and AMD Switchable Graphics drivers to prefer the
 // discrete GPU automatically regardless of the executable name (`PotatoVI.exe`).
 #[cfg(windows)]
