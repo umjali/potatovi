@@ -744,6 +744,37 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+type HeapShadowRanges = HeapRanges<std::sync::Arc<crate::shadow::Shadow>>;
+static HEAP_BUFFER_RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, HeapShadowRanges)>>> =
+    std::sync::Mutex::new(None);
+
+/// Drops cached `Arc<Shadow>` references in [`HEAP_BUFFER_RANGES`] for stale
+/// window buffers being evicted under Shared GPU Memory pressure.
+#[cfg(windows)]
+pub(crate) fn evict_heap_ranges(targets: &std::collections::HashSet<usize>) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    use windows::core::Interface;
+    let mut kept = HEAP_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = kept.as_mut() else {
+        return 0;
+    };
+    let mut dropped = 0usize;
+    for (_, ranges) in map.values_mut() {
+        for slot in &mut ranges.0 {
+            if slot
+                .as_ref()
+                .is_some_and(|(s, _, _)| targets.contains(&(s.buffer.as_raw() as usize)))
+            {
+                *slot = None;
+                dropped += 1;
+            }
+        }
+    }
+    dropped
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -755,10 +786,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // at best); all of them every 16 passes, because a view of a
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
-    type Ranges = HeapRanges<std::sync::Arc<crate::shadow::Shadow>>;
-    static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
-        std::sync::Mutex::new(None);
-    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = HEAP_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let (passes, ranges) = kept
         .get_or_insert_with(Default::default)
         .entry(std::ptr::from_ref(host) as usize)

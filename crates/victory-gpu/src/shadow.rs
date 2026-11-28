@@ -2815,8 +2815,71 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Under WDDM Shared GPU Memory pressure (>= 75%), detaches the oldest idle
+/// Shared-RAM windows from stale descriptor slots and `HEAP_BUFFER_RANGES` so
+/// `let_go_idle` can return their memory to Windows before hitting 100% OOM.
+fn evict_stale_window_slots(shared_budget: u64, shared_used: u64) {
+    if shared_budget == 0 || shared_used < shared_budget / 100 * 75 {
+        return;
+    }
+    let (idle_ms, target_bytes) = if shared_used >= shared_budget / 100 * 85 {
+        (1_500u64, 768u64 << 20)
+    } else if shared_used >= shared_budget / 100 * 80 {
+        (3_000u64, 512u64 << 20)
+    } else {
+        (8_000u64, 256u64 << 20)
+    };
+    use windows::core::Interface;
+    let candidates: Vec<(u64, u64, usize)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<(u64, u64, usize)> = map
+            .values()
+            .filter(|s| {
+                // Keep ReBAR VRAM windows (`s.mapped`) and card-backed windows:
+                // only reclaim Shared-RAM windows idle long enough.
+                !s.mapped
+                    && s.place.is_none()
+                    && s.card.is_none()
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 2)
+            })
+            .map(|s| (s.used.load(Ordering::Relaxed) & 0xffff_ffff, s.len, s.buffer.as_raw() as usize))
+            .collect();
+        list.sort_unstable_by_key(|&(ts, _, _)| ts);
+        list
+    };
+    let mut targets = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    for (_, len, raw) in candidates {
+        if bytes >= target_bytes {
+            break;
+        }
+        targets.insert(raw);
+        bytes += len;
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let ranges_dropped = crate::draw::evict_heap_ranges(&targets);
+    let slots_evicted = crate::descriptor::evict_window_slots(&targets);
+    if slots_evicted > 0 || ranges_dropped > 0 {
+        tracing::info!(
+            shared_mb = shared_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            windows = targets.len(),
+            target_mb = bytes >> 20,
+            slots_evicted,
+            ranges_dropped,
+            "shared GPU memory guard: detached stale window slots for reclamation"
+        );
+    }
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let mem = host().and_then(|h| h.video_memory());
+    if let Some([_, _, shared_budget, shared_used]) = mem {
+        evict_stale_window_slots(shared_budget, shared_used);
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2826,7 +2889,7 @@ pub(crate) fn let_go_idle() {
         }
         let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let mut idle_frames = IDLE_FRAMES;
-        if let Some([_, _, shared_budget, shared_used]) = host().and_then(|h| h.video_memory())
+        if let Some([_, _, shared_budget, shared_used]) = mem
             && shared_budget > 0
         {
             if shared_used >= shared_budget / 100 * 80 {

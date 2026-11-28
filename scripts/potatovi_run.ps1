@@ -114,8 +114,8 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_KEEP_FREED               = "0"
     $env:VICTORY_TEXTURE_BLOCK_MB         = "16"
     $env:VICTORY_RIPE_BLOCKS              = "2"
-    $env:VICTORY_WINDOW_KB                = "256"
-    $env:VICTORY_WINDOW_TAILS             = "1"
+    $env:VICTORY_WINDOW_KB                = "4096"
+    $env:VICTORY_WINDOW_TAILS             = "0"
     $env:VICTORY_WINDOWS_BAR_MB           = "1536"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
     $env:VICTORY_AUTO_WARM                = "1"
@@ -149,7 +149,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_MEMORY_CARD_MB           = "640"
     $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
-    $env:VICTORY_SCRATCH_SPARE_MB         = "64"
+    $env:VICTORY_SCRATCH_SPARE_MB         = "192"
 }
 
 if ($EffectiveProfile -eq "low") {
@@ -196,7 +196,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v8.6 (16MB TEX+STAGING + REBAR 1.5GB 97% VRAM + FAST SHARED SWEEP + 100% SPECULAR FIX) - Start: $nowStr")
+$banner.Add(" PotatoVI v8.7 (4MB NON-OVERLAP GRID + SHARED AUTO-EVICT GUARD + 16MB POOL + REBAR 1.5GB + 100% SPECULAR) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

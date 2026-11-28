@@ -284,6 +284,26 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// Releases stale buffer descriptor slots across all shader-visible view heaps
+/// whose kept host buffer is in `targets` (called under Shared GPU Memory
+/// pressure so `shadow::let_go_idle` can return old area windows to the OS).
+#[cfg(windows)]
+pub(crate) fn evict_window_slots(targets: &std::collections::HashSet<usize>) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is locked.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.evict_window_slots(targets);
+        }
+    }
+    total
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.

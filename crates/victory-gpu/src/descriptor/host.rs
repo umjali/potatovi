@@ -2347,6 +2347,36 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Under Shared GPU Memory pressure, unmakes stale buffer slots whose kept
+    /// `ID3D12Resource` raw pointer is in `targets`, returning how many slots
+    /// were released. Uses `unmake` (`retire(old)`) so in-flight GPU work
+    /// remains 100% valid while letting `shadow::let_go_idle` reclaim the RAM.
+    pub(crate) fn evict_window_slots(&self, targets: &std::collections::HashSet<usize>) -> usize {
+        if self.sampler || targets.is_empty() {
+            return 0;
+        }
+        use windows::core::Interface;
+        let mut evicted = 0usize;
+        for index in self.buffer_slots() {
+            let matches = self
+                .kept_in(index)
+                .is_some_and(|r| targets.contains(&(r.as_raw() as usize)));
+            if !matches {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            let still_matches = self
+                .kept_in(index)
+                .is_some_and(|r| targets.contains(&(r.as_raw() as usize)));
+            if still_matches {
+                self.unmake(index);
+                self.buffers.remove(index);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
