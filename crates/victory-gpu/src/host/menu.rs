@@ -50,7 +50,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT", label: "INDIRECT LIGHT (GI)", values: &[("0.8", "EST 0.8"), ("0.5", "EST 0.5"), ("1", "EST 1.0"), ("constant:0.1", "CONST 0.1"), ("constant:0.2", "CONST 0.2"), ("", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION GLOW FIX", values: &[("1", "ON (1.0)"), ("0.6,0.2", "SOFT (0.6)"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_AMBIENT_AIR", label: "INDOOR FOG CAP (GI)", values: &[("1.5", "1.5 (NIGHT OK)"), ("0", "OFF"), ("1.2", "1.2"), ("0.8", "0.8 (TIGHT)")], live: true },
-    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "VRAM TEXTURE LIMIT", values: &[("94", "94% (6GB)"), ("90", "90%"), ("88", "88%"), ("86", "86%"), ("80", "80%")], live: true },
+    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "VRAM TEXTURE LIMIT", values: &[("96", "96% (6GB+)"), ("97", "97% (MAX)"), ("94", "94% (6GB)"), ("90", "90%"), ("86", "86%"), ("80", "80%")], live: true },
     Item { var: "VICTORY_PIPELINE_WAIT_MS", label: "SHADER COMPILE WAIT", values: &[("500", "500 MS"), ("250", "250 MS"), ("100", "100 MS"), ("0", "0 MS")], live: true },
     Item { var: "VICTORY_TEXBACK_ASYNC", label: "ASYNC TEX READBACK", values: ON_OFF, live: true },
     // RESTART settings (saved to potatovi-settings.txt; require SAVE AND RESTART NOW)

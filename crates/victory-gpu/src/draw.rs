@@ -348,9 +348,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -3570,26 +3570,44 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            // For non-CBV tables, key by content + heap (ignoring ring-buffer
+            // table address) so identical descriptor tables built at different
+            // addresses in the same command list reuse the same dynamic slots.
             let has_half = half.iter().any(|&(s, _)| s == slot);
+            let has_cbv = entries().any(|u| u.kind == ResourceType::Cbv);
             let key = {
                 let mut h = RecordHash::default();
-                if has_half {
-                    for k in 0..n {
-                        let at = table + u64::from(k) * 32;
-                        // SAFETY: a descriptor slot in title memory.
-                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                        // (Another table than the same slots made for a shader
-                        // that reads them in the title's formats.)
-                        h.add([u32::from(half.contains(&(slot, k * 8))), 0, 0]);
+                if has_cbv {
+                    if has_half {
+                        for k in 0..n {
+                            let at = table + u64::from(k) * 32;
+                            // SAFETY: a descriptor slot in title memory.
+                            h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                            h.add([u32::from(half.contains(&(slot, k * 8))), 0, 0]);
+                        }
+                    } else {
+                        for k in 0..n {
+                            let at = table + u64::from(k) * 32;
+                            // SAFETY: a descriptor slot in title memory.
+                            h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                        }
                     }
+                    (table, n, h.0)
                 } else {
                     for k in 0..n {
                         let at = table + u64::from(k) * 32;
-                        // SAFETY: a descriptor slot in title memory.
-                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                        // SAFETY: a full 32-byte descriptor slot in title memory.
+                        let w = unsafe { (at as *const [u32; 8]).read_unaligned() };
+                        h.add([w[0], w[1], w[2]]);
+                        h.add([w[3], w[4], w[5]]);
+                        h.add([
+                            w[6],
+                            w[7],
+                            if has_half { u32::from(half.contains(&(slot, k * 8))) } else { 0 },
+                        ]);
                     }
+                    (heap.start, n, h.0)
                 }
-                (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (used.as_ptr() as usize, used.len(), STORES.get(), TESTED_DEPTH.get().0);
