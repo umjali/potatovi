@@ -53,6 +53,8 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
 mod port_journal;
