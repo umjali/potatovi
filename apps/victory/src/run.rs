@@ -96,21 +96,23 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let seriesx_1080p = matches!(console, Console::SeriesX)
-        && std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1");
+    let force_1080p = std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1")
+        || (matches!(console, Console::SeriesS)
+            && std::env::var("VICTORY_DISPLAY_MODE").as_deref() == Ok("1920x1080"));
     // The title's Series X scene and upscaler output stay 2560x1440 whatever
     // SDR mode it is given: `VICTORY_SERIESX_1440P=1` gives it a 1440p SDR
     // mode too, so the interface is laid out at the size it is shown at
     // (with a 1080p mode it is laid out for 1440p and drawn off-centre).
     let seriesx_1440p = matches!(console, Console::SeriesX)
         && std::env::var("VICTORY_SERIESX_1440P").as_deref() == Ok("1");
-    let images = if seriesx_1440p || seriesx_1080p {
+    let images = if seriesx_1440p || force_1080p {
         let (want_w, want_h) = if seriesx_1440p { (native_1440p::WIDTH, native_1440p::HEIGHT) } else { (1920, 1080) };
         let (ow, oh) = native_1440p::prepare_output(&mut prepared, want_w, want_h)?;
         // SAFETY: single-threaded startup before any title or GPU thread exists.
         unsafe {
             std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}"));
         }
+        let console_label = if matches!(console, Console::SeriesS) { "Series S" } else { "Series X" };
         if let Some(mode) = upscaler {
             match native_1440p::prepare_upscaler(&mut prepared, mode) {
                 Ok(()) => {
@@ -120,7 +122,7 @@ pub fn run(
                     }
                     let [rw, rh] = mode.render_size([ow, oh]);
                     println!(
-                        "display        {ow}x{oh} SDR (Series X), scene {rw}x{rh} -> {ow}x{oh} via DLSS ({})",
+                        "display        {ow}x{oh} SDR ({console_label}), scene {rw}x{rh} -> {ow}x{oh} via DLSS ({})",
                         mode.name()
                     );
                     cfg.cache_subdir(&format!("images/native-{oh}p-upscaler-{}-sdr", mode.name()))?
@@ -131,7 +133,7 @@ pub fn run(
                 }
             }
         } else {
-            println!("display        {ow}x{oh} SDR (Series X)");
+            println!("display        {ow}x{oh} SDR ({console_label})");
             cfg.cache_subdir(&format!("images/native-{oh}p-sdr"))?
         }
     } else if let Some(mode) = upscaler {

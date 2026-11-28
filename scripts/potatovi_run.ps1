@@ -201,9 +201,10 @@ foreach ($k in $Saved.Keys) {
 }
 
 $env:VICTORY_NO_LOOPBACK = "1"
-if ($EffectiveConsole -eq "series-x" -and $env:VICTORY_DISPLAY_MODE -eq "1920x1080") {
-    # Caps both Series X >1080p SDR modes (0x0615c0f0 1440p and 0x0615c100 4K)
-    # so Series X natively selects true 1920x1080 SDR (centred UI + 1080p RTs + DLSS -> 1080p).
+if ($env:VICTORY_DISPLAY_MODE -eq "1920x1080") {
+    # Caps both >1080p SDR modes (0x0615c0f0 1440p and 0x0615c100 4K) on both
+    # Series X and Series S so the title outputs true 1920x1080 SDR and DLSS
+    # scales 960x540 (Performance) -> 1920x1080 instead of 4K.
     $env:VICTORY_SERIESX_1080P = "1"
     Remove-Item "Env:VICTORY_SERIESX_1440P" -ErrorAction SilentlyContinue
 }
