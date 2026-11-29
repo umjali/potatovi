@@ -96,9 +96,7 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let force_1080p = std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1")
-        || (matches!(console, Console::SeriesS)
-            && std::env::var("VICTORY_DISPLAY_MODE").as_deref() == Ok("1920x1080"));
+    let force_1080p = std::env::var("VICTORY_SERIESX_1080P").as_deref() == Ok("1");
     // The title's Series X scene and upscaler output stay 2560x1440 whatever
     // SDR mode it is given: `VICTORY_SERIESX_1440P=1` gives it a 1440p SDR
     // mode too, so the interface is laid out at the size it is shown at
@@ -283,6 +281,14 @@ pub fn run(
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
+    }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
