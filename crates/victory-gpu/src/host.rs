@@ -424,7 +424,11 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    ram_idle_for(avail_phys, keep_freed())
+    let effective = match (avail_phys, crate::residency::headroom()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -530,7 +534,7 @@ fn sweep() {
     {
         return;
     }
-    if sweep_async() && !low_host_ram() {
+    if sweep_async() && !low_host_ram() && !crate::residency::critical_commit() {
         schedule_sweep_async();
     } else {
         sweep_now();
@@ -540,7 +544,11 @@ fn sweep() {
 fn sweep_now() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    let incremental = sweep_async() && !low_host_ram();
+    crate::residency::refresh();
+    if crate::residency::pressured() {
+        trim_spare_chunks();
+    }
+    let incremental = sweep_async() && !low_host_ram() && !crate::residency::critical_commit();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     if incremental {
         std::thread::yield_now();
@@ -637,7 +645,10 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
+    *LAG.get_or_init(|| {
+        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    })
 }
 
 /// Whether retired D3D12 resources are dropped asynchronously on a background
@@ -1080,7 +1091,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -1166,6 +1176,10 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Prime static samplers in deterministic cache order BEFORE anything
+        // creates pipelines or Streamline initializes (fixes NVIDIA driver
+        // shader-cache misses caused by random multithreaded sampler ordering).
+        crate::pipeline::samplers::prime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2196,7 +2210,7 @@ fn scratch_spare_limit() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
             mb << 20
-        } else if keep_freed() {
+        } else if keep_freed() && !crate::residency::limited_host_ram() {
             SPARE_KEPT
         } else {
             SPARE_MOST
@@ -5828,6 +5842,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Wake `victory-wide` helpers at submission start (`VICTORY_PASSES_HOT=1`)
+        // so thread wakeup latency overlaps asking/planning.
+        let _hot = crate::shadow::hot();
         let was_working = working(true);
         for run in runs {
             let id = run.take_upscale();
@@ -9270,6 +9287,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }

@@ -22,8 +22,9 @@ if ($DelaySeconds -gt 0) {
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExeDiag  = Join-Path $RepoRoot "target\diag\PotatoVI.exe"
+$ExeFast  = Join-Path $RepoRoot "target\fast\PotatoVI.exe"
 $ExeRel   = Join-Path $RepoRoot "target\release\PotatoVI.exe"
-$Exe      = if ($Profile -eq "diag" -and (Test-Path $ExeDiag)) { $ExeDiag } elseif (Test-Path $ExeRel) { $ExeRel } else { $ExeDiag }
+$Exe      = if ($Profile -eq "diag" -and (Test-Path $ExeDiag)) { $ExeDiag } elseif (Test-Path $ExeFast) { $ExeFast } elseif (Test-Path $ExeRel) { $ExeRel } else { $ExeDiag }
 
 if (-not (Test-Path $Exe)) {
     Write-Error "Binary not found at $Exe. Build it first with: cargo build --profile diag -p victory --features diagnostics"
@@ -108,7 +109,12 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_PIPELINE_WORKERS         = "2"
     $env:VICTORY_LIBRARY_TRIM             = "0"
     $env:VICTORY_D3D12_BACKGROUND         = "0"
-    $env:VICTORY_PIPELINE_WAIT_MS         = "500"
+    $env:VICTORY_PIPELINE_WAIT_MS         = "80"
+    $env:VICTORY_SAMPLER_ORDER            = "1"
+    $env:VICTORY_SYNC_IN_PLACE            = "1"
+    $env:VICTORY_SYNC_FINE                = "1"
+    $env:VICTORY_SPANS_QUICK              = "1"
+    $env:VICTORY_PASSES_HOT               = "1"
     $env:VICTORY_DYNAMIC_SLOTS            = "262144"
     $env:VICTORY_TEXBACK_ASYNC            = "1"
     $env:VICTORY_KEEP_FREED               = "0"
@@ -241,7 +247,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v9.0 (NVIDIA DLSS SUPER RESOLUTION + SUPER CPU+MEM) - Start: $nowStr")
+$banner.Add(" PotatoVI v9.15.0 (ZERO-COPY IN-PLACE + ICONIC NVIDIA TURBO + 16GB COMMIT GUARD) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

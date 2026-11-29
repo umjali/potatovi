@@ -88,10 +88,17 @@ static STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_SPARE);
 /// new limit so 6 GB VRAM / 16 GB RAM GPUs never hoard 640-862 MB of idle
 /// blocks. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let keep = crate::host::keep_freed();
+    let pressure = crate::residency::pressured();
+    let keep = crate::host::keep_freed() && !pressure;
     let tex_spares = spares(memory, keep);
     let small_spares = if tex_spares > SPARE { SMALL_SPARE_KEPT } else { SMALL_SPARE };
-    let stg_spares = staging_spares(memory, keep);
+    let stg_spares = if crate::residency::critical_commit() {
+        0
+    } else if pressure {
+        staging_spares(memory, false).min(1)
+    } else {
+        staging_spares(memory, keep)
+    };
     SPARES.store(tex_spares, Ordering::Relaxed);
     SMALL_SPARES.store(small_spares, Ordering::Relaxed);
     STAGING_SPARES.store(stg_spares, Ordering::Relaxed);
@@ -495,6 +502,13 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     staging.pack = *PACK.get_or_init(|| std::env::var_os("VICTORY_STAGING_PACK").is_some_and(|v| v == "1"));
     let (piece, memory, again) = staging.take(bytes, 512, now(), || {
+        // Only gate speculative bindless prefetch on staging-pool growth
+        // headroom; table-bound textures and decoration bakes are sampled
+        // immediately and would otherwise read uninitialized/reused VRAM.
+        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+        if speculative && !crate::residency::allow_staging_growth(false) {
+            return None;
+        }
         let (buffer, data) = host.upload_buffer(STAGING_BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -692,6 +706,7 @@ pub(crate) unsafe fn texture(
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no block of texture memory");
             }
             if let Some(h) = &heap

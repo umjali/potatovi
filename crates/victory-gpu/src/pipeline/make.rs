@@ -157,7 +157,9 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Title frames that get [`WARMUP_MS`] of waiting.
 const WARMUP_FRAMES: u64 = 60;
-const WARMUP_MS: u64 = 500;
+/// Cap warmup wait to 80 ms/frame (from ICONIC-GDK-NVIDIA) to prevent multi-second freezes
+/// when new shaders appear in busy areas while still compiling asynchronously.
+const WARMUP_MS: u64 = 80;
 /// Waiting per frame after the warm-up frames.
 const STEADY_MS: u64 = 8;
 
@@ -223,17 +225,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let frame = crate::frame::current();
-        let first = match p.waited_frame.compare_exchange(
-            u64::MAX,
-            frame,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => frame,
-            Err(f) => f,
-        };
-        if first == frame {
+        if p.screen && screens_first() {
             wait(p, frame);
+        } else {
+            let first = match p.waited_frame.compare_exchange(
+                u64::MAX,
+                frame,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => frame,
+                Err(f) => f,
+            };
+            if first == frame {
+                wait(p, frame);
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -353,7 +359,12 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count_for(
+                None,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+                crate::residency::limited_host_ram(),
+            ) / 4)
+                .max(1)
         }
     })
 }
@@ -478,23 +489,25 @@ const PIPELINE_STACK: usize = 64 << 20;
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`worker_count_for`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
+        let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -566,11 +579,13 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count_for(None, 1, false), 2);
+        assert_eq!(worker_count_for(None, 24, false), 16);
+        assert_eq!(worker_count_for(None, 64, false), 16);
+        assert_eq!(worker_count_for(None, 24, true), 8);
+        assert_eq!(worker_count_for(Some(0), 24, false), 1);
+        assert_eq!(worker_count_for(Some(20), 24, false), 20);
+        assert_eq!(worker_count_for(Some(20), 24, true), 20);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
