@@ -3406,6 +3406,7 @@ impl State {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
+                crate::scene_map::touch_slot(index, crate::frame::current());
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
@@ -3676,8 +3677,13 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
+                let frame = crate::frame::current();
                 for k in (0..n).filter(|&k| n <= 64 || entry_kind(k).is_some()) {
                     host.slot_tabled(title + k);
+                    crate::scene_map::touch_slot(title + k, frame);
+                }
+                for &k in selected.iter() {
+                    crate::scene_map::touch_slot(title + k, frame);
                 }
             }
             let list_views = crate::descriptor::host::list_views();

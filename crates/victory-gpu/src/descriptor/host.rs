@@ -982,16 +982,29 @@ impl TextureQueue {
     }
 
     fn due_with(&self, frame: u64, max: usize, newest_bias: bool) -> Vec<(u32, u64)> {
+        let mut on_screen: Vec<(u64, u32, u64)> = Vec::new();
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+            if newest_bias && crate::scene_map::slot_tier(index, frame) == crate::scene_map::Tier::OnScreen {
+                on_screen.push((w.written, index, w.write));
+                continue;
+            }
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        on_screen.sort_unstable_by(newest_first);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(on_screen.len() + again.len() + fresh.len()));
+        if !on_screen.is_empty() {
+            let take = on_screen.len().min(max);
+            crate::scene_map::note_promoted(take as u64);
+            for item in on_screen.iter().take(take) {
+                order.push((item.1, item.2));
+            }
+        }
         let (mut a_new, mut a_old) = (0, again.len());
         let (mut f_new, mut f_old) = (0, fresh.len());
         if newest_bias {
@@ -2486,26 +2499,37 @@ impl HostHeap {
             return 0;
         }
         use std::sync::atomic::Ordering::Relaxed;
-        let candidates: Vec<u32> = {
+        let frame = crate::frame::current();
+        let mut candidates: Vec<(crate::scene_map::Tier, u32)> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             placed
                 .by_slot
                 .keys()
                 .copied()
-                .filter(|&index| {
+                .filter_map(|index| {
                     let i = index as usize;
-                    i < self.tabled.len()
-                        && self.tabled[i].load(Relaxed) == 0
-                        && targets.contains(&self.kept_raw[i].load(Relaxed))
+                    if i >= self.tabled.len()
+                        || self.tabled[i].load(Relaxed) != 0
+                        || !targets.contains(&self.kept_raw[i].load(Relaxed))
+                    {
+                        return None;
+                    }
+                    if crate::scene_map::is_slot_protected(index, frame) {
+                        return None;
+                    }
+                    Some((crate::scene_map::slot_tier(index, frame), index))
                 })
                 .collect()
         };
+        // Evict Tier 2 (OffScreen) before Tier 1 (Near); Tier 0 (OnScreen) is shielded above.
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut evicted = 0usize;
-        for index in candidates {
+        for (_, index) in candidates {
             let _made = self.made.lock(index);
             let i = index as usize;
             if i < self.tabled.len()
                 && self.tabled[i].load(Relaxed) == 0
+                && !crate::scene_map::is_slot_protected(index, frame)
                 && targets.contains(&self.kept_raw[i].load(Relaxed))
             {
                 self.unmake(index);

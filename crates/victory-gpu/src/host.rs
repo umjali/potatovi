@@ -9692,6 +9692,10 @@ impl Meter {
                     mb(ev_b),
                     mb(sl_b),
                 );
+                let (t0, t1, t2, promoted, shielded) = crate::scene_map::census(crate::frame::current());
+                tracing::info!(
+                    "scene map (visibility tiers): on-screen(T0) {t0} slots, near(T1) {t1}, off-screen(T2) {t2} | promoted {promoted}, eviction-shielded {shielded}"
+                );
             }
             {
                 let [queued, due, away, partly, oldest] =
