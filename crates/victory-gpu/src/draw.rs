@@ -2627,8 +2627,12 @@ impl State {
                 .unwrap_or(100)
                 .clamp(50, 100)
         });
-        let boot_grace = baking || only || crate::resource::in_world_boot_grace(frame);
         let vram_pct = crate::resource::last_vram_pct();
+        // When a scene transition leaves a large texture backlog (>=256 due) and
+        // VRAM has comfortable headroom (<74%), bypass Pri 2/3 cadence throttling
+        // so map textures & LUTs settle in seconds instead of cycling for minutes.
+        let backlog_drain = on_time >= 256 && vram_pct < 74;
+        let boot_grace = baking || only || backlog_drain || crate::resource::in_world_boot_grace(frame);
         let mut world_served = 0usize;
         let mut misc_served = 0usize;
         // What a table entry of a texture a shader samples says.
@@ -2765,6 +2769,12 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                if len <= 4096 {
+                    // Tiny placed LUTs / probe tables (e.g. 256 B sky/exposure LUTs)
+                    // are often filled right after descriptor write; recheck in 1 frame
+                    // instead of 4 so they snap to the right state immediately.
+                    again_in = 1;
+                }
                 let dim = resource[0];
                 let array_sz = resource[7] & 0xffff;
                 let mips = resource[7] >> 16;

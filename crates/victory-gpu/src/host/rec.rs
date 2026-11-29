@@ -79,9 +79,20 @@ impl Rec {
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        // Deduplicate back-to-back null-resource global UAV barriers with no GPU
+        // commands in between (Deref flushes `held` before any draw/dispatch/copy).
+        let mut has_global_uav = held.0.iter().any(is_global_uav);
+        for b in barriers {
+            if is_global_uav(b) {
+                if has_global_uav {
+                    continue;
+                }
+                has_global_uav = true;
+            }
+            held.0.push(unsafe { std::ptr::read(b) });
+        }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(true, Relaxed);
+        self.any.store(!held.0.is_empty(), Relaxed);
     }
 
     /// What is held goes to the list, in one call.
@@ -97,6 +108,16 @@ impl Rec {
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
+}
+
+/// Whether `b` is a null-resource global UAV barrier (synchronizes all UAVs).
+fn is_global_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    if b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
+        return false;
+    }
+    // SAFETY: `Type == UAV`, so the `UAV` union arm is active.
+    unsafe { b.Anonymous.UAV.pResource.as_ref().is_none() }
 }
 
 /// The resource a state change or aliasing names (its interface pointer).

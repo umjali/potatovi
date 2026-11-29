@@ -2164,12 +2164,63 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Whether `groups` in an enhanced `Barrier()` call contains any barrier that
+/// orders shader UAV writes (`AccessBefore == COMMON (0)` or `UNORDERED_ACCESS (0x80)`).
+/// Pure RT/DSV/Copy/SRV transitions are already emitted per-resource by our host
+/// state tracker, so emitting a full-GPU null `UAV_BARRIER` for them stalls the
+/// pipeline unnecessarily. Controlled by `VICTORY_SMART_BARRIERS` (default on;
+/// `0` restores unconditional global `UAV_BARRIER`).
+#[cfg(windows)]
+fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
+    static SMART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SMART.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_none_or(|v| v != "0")) {
+        return true;
+    }
+    if groups.is_null() {
+        return true;
+    }
+    #[repr(C)]
+    struct BarrierGroup {
+        kind: u32,
+        num: u32,
+        ptr: *const u8,
+    }
+    const ACCESS_COMMON: u32 = 0;
+    const ACCESS_UAV: u32 = 0x80;
+    // D3D12_GLOBAL_BARRIER = 16 B, D3D12_TEXTURE_BARRIER = 64 B, D3D12_BUFFER_BARRIER = 40 B.
+    // All three start with (SyncBefore: u32, SyncAfter: u32, AccessBefore: u32, AccessAfter: u32).
+    // SAFETY: title passes `count` valid D3D12_BARRIER_GROUP entries.
+    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    for g in slice {
+        if g.num == 0 {
+            continue;
+        }
+        let stride: usize = match g.kind {
+            0 => 16,
+            1 => 64,
+            2 => 40,
+            _ => return true,
+        };
+        if g.ptr.is_null() || g.num > 4096 {
+            return true;
+        }
+        for i in 0..(g.num as usize) {
+            // SAFETY: `AccessBefore` is at byte offset 8 in every D3D12_*_BARRIER struct.
+            let access_before = unsafe { g.ptr.add(i * stride + 8).cast::<u32>().read_unaligned() };
+            if access_before == ACCESS_COMMON || (access_before & ACCESS_UAV) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2184,13 +2235,16 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if !barrier_groups_need_uav(count, groups) {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
