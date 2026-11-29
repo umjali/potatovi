@@ -1431,7 +1431,7 @@ pub(crate) static POOL_CAP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { s
 
 #[cfg(windows)]
 fn note_vram_sample(memory: Option<[u64; 4]>) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if let Some([budget, used, ..]) = memory
         && budget > 0
     {
@@ -1439,6 +1439,24 @@ fn note_vram_sample(memory: Option<[u64; 4]>) {
         let pct = ((u128::from(used) * 100) / u128::from(budget)).min(200) as u32;
         LAST_VRAM_PCT.store(pct, Relaxed);
     }
+    if FIRST_WORLD_FRAME.load(Relaxed) == 0 && KINDS[0].load(Relaxed) >= 2_000 {
+        let f = (crate::frame::current() as u32).max(1);
+        let _ = FIRST_WORLD_FRAME.compare_exchange(0, f, Acquire, Relaxed);
+    }
+}
+
+/// Last sampled raw VRAM usage percentage (0..=200).
+#[cfg(windows)]
+pub(crate) fn last_vram_pct() -> u32 {
+    LAST_VRAM_PCT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True during boot / initial 180 frames of world streaming so spawn assets
+/// stream quickly before cadence throttling kicks in.
+#[cfg(windows)]
+pub(crate) fn in_world_boot_grace(frame: u64) -> bool {
+    let first = FIRST_WORLD_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    first == 0 || frame < u64::from(first).saturating_add(180)
 }
 
 #[cfg(windows)]
@@ -1493,11 +1511,17 @@ pub(crate) fn want_level(this: This, first: u32) {
     // Never tear down an already-working lower-mip texture under tight VRAM
     // pressure: doing so when the pool cannot allocate the larger mip turns
     // live character skin / scene materials permanently black.
+    // Exception: if the texture is stuck at a tiny tail mip (`base >= 3`) AND
+    // we already have >= 16 MiB of free pool holes, allow recovery upgrade at
+    // 0 MB net new VRAM so hero/player skin never stays blurred/empty.
     let vram_pct = LAST_VRAM_PCT.load(Relaxed);
+    let pool_free = crate::pool::texture_room();
+    let can_recover_tiny = host.base >= 3 && pool_free >= (16 << 20);
     if !aliased
+        && !can_recover_tiny
         && (!ALLOW_NEW_BLOCK.load(Relaxed)
             || vram_pct >= 78
-            || (vram_pct >= 65 && crate::pool::texture_room() < (32 << 20)))
+            || (vram_pct >= 65 && pool_free < (32 << 20)))
     {
         POOL_CAP_STATS[2].fetch_add(1, Relaxed);
         return;
@@ -1648,6 +1672,16 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether `this` is a valid title-filled texture that was soft-deferred by
+/// VRAM budget (`HostTex::Deferred`, NOT permanently refused), so callers hold
+/// its descriptor slot for retry instead of permanently dropping it to NULL.
+#[cfg(windows)]
+pub(crate) fn is_deferred_title_texture(this: This) -> bool {
+    !this.is_null()
+        && fills(&resource(this).desc)
+        && !resource(this).host.refused.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -3163,8 +3197,16 @@ fn host_texture_as(
             crate::pool::PoolOutcome::Fallback => {}
         }
     }
+    // Allow critical small/special non-pooled textures (<= 4 MiB: 3D LUTs,
+    // skin SSS maps, Texture2DArray, XOR-swizzled character composites) up to
+    // 95% VRAM even when `ALLOW_NEW_BLOCK=false`, while still strictly blocking
+    // large committed fallbacks so VRAM never overflows.
     if !reserved && fills(desc) && !allow_new {
-        return HostTex::Deferred;
+        let est = footprint(desc).map_or(u64::MAX, |f| f.size);
+        let pct = LAST_VRAM_PCT.load(std::sync::atomic::Ordering::Relaxed);
+        if est > (4 << 20) || pct >= 95 {
+            return HostTex::Deferred;
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

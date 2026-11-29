@@ -9703,6 +9703,12 @@ impl Meter {
                     crate::resource::active_pool_max_dim(),
                     mb(saved_b),
                 );
+                let [p1, p2, p3, w_throt, m_throt, m_pause, def_held] =
+                    [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::REQUEST_SHAPER[i].load(Ordering::Relaxed));
+                let coalesced = crate::descriptor::host::DEBOUNCED_COALESCED.load(Ordering::Relaxed);
+                tracing::info!(
+                    "request shaper (3-tier): served pri1(hero)={p1} pri2(world)={p2} pri3(misc)={p3} | coalesced={coalesced}, throttled world={w_throt} misc={m_throt}, misc_paused_vram={m_pause}, deferred_held={def_held}"
+                );
             }
             {
                 let [queued, due, away, partly, oldest] =

@@ -902,6 +902,25 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the start: rapid bindless slot overwrites coalesced inside
+/// `TextureQueue` before the previous write ever ran an upload.
+pub(crate) static DEBOUNCED_COALESCED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Optional debounce delay in frames (`VICTORY_TEXTURE_DEBOUNCE_FRAMES`,
+/// default `0`, max `16`) for non-OnScreen bindless texture slot writes so
+/// bursty overwrites coalesce into 1 upload instead of wasting CPU/VRAM.
+fn debounce_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DEBOUNCE_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(16)
+    })
+}
+
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
 /// before.
@@ -954,6 +973,9 @@ impl TextureQueue {
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
         if seen && self.slots.contains_key(&index) {
             return;
+        }
+        if !seen && self.slots.contains_key(&index) {
+            DEBOUNCED_COALESCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.writes += 1;
         let write = self.writes;
@@ -1096,6 +1118,15 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+        }
+    }
+
+    /// Paces slot `index` to a future frame (`due`) for cadence/volume shaping
+    /// without counting it as an unmapped miss (`looks`) and without moving it
+    /// to the full-card `held` set.
+    fn defer(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = w.due.max(due);
         }
     }
 
@@ -1936,6 +1967,11 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
     }
 
+    /// See [`TextureQueue::defer`].
+    pub(crate) fn texture_slot_defer(&self, index: u32, write: u64, due: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).defer(index, write, due);
+    }
+
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
@@ -2630,6 +2666,13 @@ impl HostHeap {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
+            } else if !seen {
+                let d = debounce_frames();
+                if d > 0 && crate::scene_map::slot_tier(index, frame) != crate::scene_map::Tier::OnScreen {
+                    frame + d
+                } else {
+                    0
+                }
             } else {
                 0
             };
@@ -5980,6 +6023,28 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    #[test]
+    fn defer_paces_requests_without_bumping_looks_or_held() {
+        let mut q = TextureQueue::default();
+        q.written(42, 10, 0, false);
+        let due10 = q.due(10, 16);
+        assert_eq!(due10.len(), 1);
+        let (slot, write) = due10[0];
+        assert_eq!(slot, 42);
+        // Pace slot 42 to frame 15 without treating it as unmapped/held.
+        q.defer(slot, write, 15);
+        assert!(q.due(14, 16).is_empty());
+        assert_eq!(q.census(14)[2], 0, "deferred slot is not waiting for memory");
+        assert_eq!(q.room(14), 0, "deferred slot is not in held set");
+        assert_eq!(q.due(15, 16), vec![(42, write)]);
+        // Overwriting a queued slot before it runs coalesces into a single entry.
+        let before = DEBOUNCED_COALESCED.load(std::sync::atomic::Ordering::Relaxed);
+        q.written(42, 15, 19, false);
+        assert!(DEBOUNCED_COALESCED.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(q.due(18, 16).is_empty());
+        assert_eq!(q.due(19, 16).len(), 1);
     }
 
     /// Textures of which only the smallest levels are held, packed into

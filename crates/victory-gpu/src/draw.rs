@@ -676,6 +676,9 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// 3-tier request shaper telemetry since the start:
+/// `[pri1_hero, pri2_world, pri3_misc, world_throttled, misc_throttled, misc_paused_vram, deferred_held]`.
+pub(crate) static REQUEST_SHAPER: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -2287,6 +2290,57 @@ impl State {
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         let most = (4000 / took).clamp(16, 256);
+        // Unmapped bindless slots wake immediately via `texture_slots_remapped`
+        // when DirectStorage commits their pages, so idle polling can back off
+        // exponentially up to ~30s instead of re-probing every 4s.
+        let most_unmapped = (30_000 / took).clamp(64, 1024);
+        // 3-tier request frequency & volume shaping (Pri 1 Hero/Player/OnScreen
+        // = 1/1 every frame; Pri 2 World & Vehicles = cadence + pass cap;
+        // Pri 3 Misc/Clutter <=64 KiB = slower cadence + VRAM pause gate).
+        static WORLD_CADENCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let world_cadence = *WORLD_CADENCE.get_or_init(|| {
+            std::env::var("VICTORY_WORLD_CADENCE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 16)
+        });
+        static WORLD_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let world_max = *WORLD_MAX.get_or_init(|| {
+            std::env::var("VICTORY_WORLD_MAX_PER_PASS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(usize::MAX)
+        });
+        static MISC_CADENCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let misc_cadence = *MISC_CADENCE.get_or_init(|| {
+            std::env::var("VICTORY_MISC_CADENCE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 32)
+        });
+        static MISC_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let misc_max = *MISC_MAX.get_or_init(|| {
+            std::env::var("VICTORY_MISC_MAX_PER_PASS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(usize::MAX)
+        });
+        static MISC_PAUSE_PCT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let misc_pause_pct = *MISC_PAUSE_PCT.get_or_init(|| {
+            std::env::var("VICTORY_MISC_PAUSE_PERCENT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(100)
+                .clamp(50, 100)
+        });
+        let boot_grace = baking || crate::resource::in_world_boot_grace(frame);
+        let vram_pct = crate::resource::last_vram_pct();
+        let mut world_served = 0usize;
+        let mut misc_served = 0usize;
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -2354,7 +2408,9 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            let mut is_recheck_dynamic = false;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+                is_recheck_dynamic = true;
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
@@ -2392,16 +2448,30 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            // Classify request into Priority 1 (Hero/Player/OnScreen/Dynamic/Special),
+            // Priority 2 (World & Vehicles > 64 KiB), or Priority 3 (Misc <= 64 KiB).
+            let mut req_pri: u8 = 1;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let dim = resource[0];
+                let array_sz = resource[7] & 0xffff;
+                let mips = resource[7] >> 16;
+                let is_plain_2d_mip = dim == 3 && array_sz == 1 && mips > 1;
+                if is_plain_2d_mip
+                    && !boot_grace
+                    && !is_recheck_dynamic
+                    && crate::scene_map::slot_tier(index, frame) != crate::scene_map::Tier::OnScreen
+                {
+                    req_pri = if len > (64 << 10) { 2 } else { 3 };
+                }
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    host.texture_slot_later(index, write, frame, most_unmapped);
                     continue;
                 }
                 host.texture_slot_here(index);
@@ -2416,6 +2486,26 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+            }
+            // Enforce Pri 2 (World/Vehicles) & Pri 3 (Misc) frequency/volume shaping
+            // while keeping Pri 1 (Hero/Player/OnScreen/Special) at full 1/1 priority.
+            if req_pri == 2 {
+                if (world_cadence > 1 && !frame.is_multiple_of(world_cadence)) || world_served >= world_max {
+                    REQUEST_SHAPER[3].fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_defer(index, write, frame + world_cadence.max(1));
+                    continue;
+                }
+            } else if req_pri == 3 {
+                if misc_pause_pct < 100 && vram_pct >= misc_pause_pct {
+                    REQUEST_SHAPER[5].fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_defer(index, write, frame + most);
+                    continue;
+                }
+                if (misc_cadence > 1 && !frame.is_multiple_of(misc_cadence)) || misc_served >= misc_max {
+                    REQUEST_SHAPER[4].fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_defer(index, write, frame + misc_cadence.max(1));
+                    continue;
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2500,12 +2590,33 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if texture.is_none() && crate::resource::is_deferred_title_texture(resource) {
+                // Soft VRAM defer (`HostTex::Deferred`): NEVER mark `done`!
+                // Hold the slot for retry so character skin/hero/world textures
+                // never drop out of the upload queue into permanent black NULL.
+                REQUEST_SHAPER[6].fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_held(index, write, frame + most);
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
                 continue;
+            }
+            match req_pri {
+                1 => {
+                    REQUEST_SHAPER[0].fetch_add(1, Ordering::Relaxed);
+                }
+                2 => {
+                    world_served += 1;
+                    REQUEST_SHAPER[1].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    misc_served += 1;
+                    REQUEST_SHAPER[2].fetch_add(1, Ordering::Relaxed);
+                }
             }
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
