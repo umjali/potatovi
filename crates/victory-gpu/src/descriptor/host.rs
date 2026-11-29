@@ -2477,6 +2477,44 @@ impl HostHeap {
         evicted
     }
 
+    /// Under VRAM pressure, detaches the oldest non-tabled bindless placed
+    /// texture slots whose kept `ID3D12Resource` raw pointer is in `targets`.
+    /// Uses `unmake` (`retire(old)`) so in-flight GPU work stays 100% valid
+    /// while letting `resource::let_go_idle` reclaim the VRAM for new regions.
+    pub(crate) fn evict_texture_slots(&self, targets: &std::collections::HashSet<usize>) -> usize {
+        if self.sampler || targets.is_empty() {
+            return 0;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let candidates: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed
+                .by_slot
+                .keys()
+                .copied()
+                .filter(|&index| {
+                    let i = index as usize;
+                    i < self.tabled.len()
+                        && self.tabled[i].load(Relaxed) == 0
+                        && targets.contains(&self.kept_raw[i].load(Relaxed))
+                })
+                .collect()
+        };
+        let mut evicted = 0usize;
+        for index in candidates {
+            let _made = self.made.lock(index);
+            let i = index as usize;
+            if i < self.tabled.len()
+                && self.tabled[i].load(Relaxed) == 0
+                && targets.contains(&self.kept_raw[i].load(Relaxed))
+            {
+                self.unmake(index);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.

@@ -384,6 +384,21 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// Unconditionally evicts a committed D3D12 resource from VRAM into WDDM backing
+/// store (preserving every byte until [`make_resident_always`] restores it).
+pub(crate) fn evict_resource(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    let pageable: ID3D12Pageable = object.cast()?;
+    // SAFETY: caller ensures no in-flight command list or bindless slot reads `object`.
+    unsafe { device.Evict(&[Some(pageable)]) }
+}
+
+/// Unconditionally restores an evicted D3D12 resource back into VRAM.
+pub(crate) fn make_resident_always(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    let pageable: ID3D12Pageable = object.cast()?;
+    // SAFETY: a live resource of this device.
+    unsafe { device.MakeResident(&[Some(pageable)]) }
+}
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -9667,12 +9682,15 @@ impl Meter {
                     kinds[2],
                     mb(kinds[3]),
                 );
-                let (act_n, act_b, i30_n, i30_b, i120_n, i120_b) = crate::resource::target_idle_census();
+                let (act_n, act_b, i30_n, i30_b, i120_n, i120_b, ev_n, ev_b, sl_n, sl_b) =
+                    crate::resource::target_idle_census();
                 tracing::info!(
-                    "host render targets & UAVs idle census: active(<5s) {act_n} ({} MB), idle(>30s) {i30_n} ({} MB), idle(>120s) {i120_n} ({} MB)",
+                    "host render targets & UAVs idle census: active(<5s) {act_n} ({} MB), idle(>30s) {i30_n} ({} MB), idle(>120s) {i120_n} ({} MB) [evicted to RAM: {ev_n} ({} MB), held by slot: {sl_n} ({} MB)]",
                     mb(act_b),
                     mb(i30_b),
                     mb(i120_b),
+                    mb(ev_b),
+                    mb(sl_b),
                 );
             }
             {

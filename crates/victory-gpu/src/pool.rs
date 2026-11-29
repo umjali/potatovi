@@ -606,8 +606,24 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     }
 }
 
-/// A texture of `desc` (no target, depth or unordered access) in a block;
-/// `None`: not pooled, or the host refused.
+/// Outcome of attempting to carve a texture out of a pooled VRAM block.
+pub(crate) enum PoolOutcome {
+    /// Placed inside an existing or newly created block.
+    Made(ID3D12Resource),
+    /// Existing blocks have no hole big enough AND creating a new VRAM block
+    /// is forbidden by the VRAM ceiling (`allow_new_block == false`). Caller
+    /// must defer softly without falling back to `CreateCommittedResource` and
+    /// without permanently marking the texture refused.
+    NoBudget,
+    /// Texture does not belong in a pool (pool disabled, too large, or D3D12
+    /// placement error) — caller may fall back to `CreateCommittedResource`.
+    Fallback,
+}
+
+/// A texture of `desc` (no target, depth or unordered access) in a block.
+/// When `allow_new_block` is `false`, only already-allocated free holes inside
+/// existing blocks are used (zero net new VRAM); if none fits, returns
+/// [`PoolOutcome::NoBudget`].
 ///
 /// # Safety
 /// `desc` is a valid description.
@@ -615,9 +631,10 @@ pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+    allow_new_block: bool,
+) -> PoolOutcome {
     if !on() {
-        return None;
+        return PoolOutcome::Fallback;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
@@ -631,32 +648,48 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
-        return None;
+        return PoolOutcome::Fallback;
     }
     let use_small = texture_split() && info.SizeInBytes <= SMALL_TEXTURE_MAX;
     let target_pool = if use_small { &SMALL_TEXTURES } else { &TEXTURES };
     let tex_block = if use_small { SMALL_TEXTURE_BLOCK } else { texture_block_bytes() };
+    let ripe = Ripe::now();
+    let max_fit = if ripe.ahead > 0 { tex_block } else { tex_block / 2 };
+    if info.SizeInBytes == 0 || info.SizeInBytes > max_fit {
+        return PoolOutcome::Fallback;
+    }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(target_pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: tex_block,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let Some((piece, heap, again)) = lock(target_pool).take_ripe(
+        info.SizeInBytes,
+        info.Alignment.max(1),
+        now(),
+        ripe,
+        || {
+            if !allow_new_block {
+                return None;
+            }
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: tex_block,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        },
+    ) else {
+        return if allow_new_block { PoolOutcome::Fallback } else { PoolOutcome::NoBudget };
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -685,11 +718,11 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            PoolOutcome::Made(made)
         }
         _ => {
             lock(target_pool).give(piece, now());
-            None
+            PoolOutcome::Fallback
         }
     }
 }
@@ -814,7 +847,9 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: a valid description.
-        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let PoolOutcome::Made(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON, true) }) else {
+            return;
+        };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         let resting = || lock(&TEXTURES).resting.len() + lock(&SMALL_TEXTURES).resting.len();
         let before = resting();
@@ -863,6 +898,31 @@ mod tests {
     }
 
     #[test]
+    fn no_new_block_reuses_holes_without_growing_heaps() {
+        static CAP: AtomicUsize = AtomicUsize::new(1);
+        let mut pool: Pool<u32> = Pool::with_limit(2, SMALL_TEXTURE_BLOCK, &CAP);
+        let next = std::cell::Cell::new(0u32);
+        let make_yes = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        // Fill 1 block completely (64 x 64 KiB).
+        let mut pieces = Vec::new();
+        for _ in 0..64 {
+            pieces.push(pool.take(64 << 10, 64 << 10, 0, make_yes).unwrap().0);
+        }
+        assert_eq!(pool.blocks(), 1);
+        // With allow_new_block = false (make returns None), full block refuses cleanly without growing.
+        assert!(pool.take(64 << 10, 64 << 10, 0, || None).is_none());
+        assert_eq!(pool.blocks(), 1);
+        // Free 1 piece and wait REST: allow_new_block = false reuses the exact hole at 0 net VRAM growth!
+        pool.give(pieces.pop().unwrap(), 10);
+        let (reused, id, again) = pool.take(64 << 10, 64 << 10, 10 + REST, || None).unwrap();
+        assert_eq!((id, again, pool.blocks()), (1, true, 1));
+        assert_eq!(reused.len, 64 << 10);
+    }
+
+    #[test]
     fn staging_piece_starts_zeroed() {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
@@ -896,7 +956,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: valid descriptions on live host device.
-        let Some(pooled) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else {
+        let PoolOutcome::Made(pooled) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON, true) }) else {
             return;
         };
         assert!(is_pooled(&pooled), "placed pooled texture must report is_pooled=true");

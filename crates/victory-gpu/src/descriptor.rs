@@ -379,6 +379,27 @@ pub(crate) fn evict_window_slots(targets: &std::collections::HashSet<usize>) -> 
     total
 }
 
+/// Detaches the oldest non-tabled bindless placed texture slots holding any of
+/// the `ID3D12Resource` raw pointers in `targets` (called by `resource::let_go_idle`
+/// under VRAM pressure so textures from old regions actually free VRAM for the
+/// player's current area).
+#[cfg(windows)]
+pub(crate) fn evict_texture_slots(targets: &std::collections::HashSet<usize>) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is locked.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.evict_texture_slots(targets);
+        }
+    }
+    total
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.

@@ -1208,6 +1208,13 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// True while this committed resource has been paged out via
+    /// `ID3D12Device::Evict` (content preserved in RAM; restored via
+    /// `MakeResident` on next use).
+    evicted: std::sync::atomic::AtomicBool,
+    /// Frame number when this host texture was created (used by bindless LRU
+    /// eviction to permanently protect boot/player/global textures).
+    born: u32,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1589,7 +1596,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                match host_texture_as(&r.desc, r.host.state, clear, true) {
+                    HostTex::Made(t) => Some(t),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1613,12 +1627,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
-        };
-        let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
-            return None;
+            Some(texture) => texture,
+            None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
+                HostTex::Made(t) => t,
+                HostTex::Deferred => return None,
+                HostTex::Refused => {
+                    r.host.refused.store(true, Relaxed);
+                    return None;
+                }
+            },
         };
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
@@ -1658,6 +1675,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+    }
+    if let Some((host, twin)) = made.as_ref() {
+        host.ensure_resident();
+        if let Some(t) = twin {
+            t.colour.ensure_resident();
+            if let Some(p) = &t.plane {
+                p.ensure_resident();
+            }
+        }
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -1726,13 +1752,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
+        ALLOW_NEW_BLOCK.store(true, Relaxed);
         return true;
     }
-    // If our pooled texture heaps already hold >= 16 MiB of free reusable holes,
-    // allow new textures (e.g. entering a new region / island sand) to reuse
-    // those pre-allocated slots at ZERO net new VRAM cost, even while total
-    // VRAM sits above `room_percent()`. Only enforce the % ceiling when a new
-    // D3D12 heap block would need to be allocated.
+    // Strict VRAM ceiling for allocating NEW D3D12 heap blocks (`ALLOW_NEW_BLOCK`):
+    // once raw VRAM hits `room_percent()`, `pool::texture()` is forbidden from
+    // creating any new heap blocks (preventing 5.6 GB / 107% overflow), YET
+    // `room()` still returns `true` whenever >= 8 MiB of pre-allocated free
+    // holes exist inside `pool.rs` so new region textures (pier/sand/NPCs)
+    // seamlessly reuse freed slots at 0 MB net new VRAM cost.
     let pool_free = crate::pool::texture_room();
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -1740,15 +1768,26 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            if pool_free >= 16 << 20 && u128::from(used) * 100 < u128::from(budget) * 99 {
+            let ceiling = budget / 100 * room_percent();
+            let allow_new = used + crate::shadow::card_room_kept() + targets_room_kept() < ceiling;
+            ALLOW_NEW_BLOCK.store(allow_new, Relaxed);
+            if allow_new {
                 return true;
             }
-            used.saturating_sub(pool_free) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            pool_free >= 8 << 20
         }
-        None => filled < WITHOUT_BUDGET,
+        None => {
+            ALLOW_NEW_BLOCK.store(filled < WITHOUT_BUDGET, Relaxed);
+            filled < WITHOUT_BUDGET
+        }
     }
 }
+
+/// Whether `pool::texture` and `CreateCommittedResource` for title-filled
+/// textures may allocate new VRAM from D3D12 (false once raw VRAM reaches
+/// `VICTORY_TEXTURE_ROOM_PERCENT`, forcing reuse of existing free holes only).
+#[cfg(windows)]
+static ALLOW_NEW_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
@@ -2274,6 +2313,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    drop(all);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2283,6 +2323,140 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    evict_idle_targets();
+    evict_bindless_lru(memory);
+}
+
+/// Frame when world streaming began (`KINDS[0] >= 2000`): every texture born
+/// at or before `FIRST_WORLD_FRAME + 60` (boot, HUD, player, sky, water, LUTs)
+/// is permanently pinned against bindless LRU eviction.
+#[cfg(windows)]
+static FIRST_WORLD_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Under VRAM pressure on <=6 GiB GPUs (`VICTORY_BINDLESS_LRU`, on by default
+/// unless `0`), detaches the oldest non-boot, non-tabled bindless scene texture
+/// slots so `let_go_idle` can actually free old-region VRAM when the player
+/// travels to a new area (pier/island/interior).
+#[cfg(windows)]
+fn evict_bindless_lru(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    use windows::core::Interface;
+    let Some([budget, used, ..]) = memory else {
+        return;
+    };
+    if budget == 0 {
+        return;
+    }
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let on = match *MODE.get_or_init(|| match std::env::var("VICTORY_BINDLESS_LRU").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => budget <= (6 << 30),
+    };
+    if !on {
+        return;
+    }
+    let alive = KINDS[0].load(Relaxed);
+    let mut first_world = FIRST_WORLD_FRAME.load(Relaxed);
+    if first_world == 0 {
+        if alive >= 2_000 {
+            let f = (crate::frame::current() as u32).max(1);
+            let _ = FIRST_WORLD_FRAME.compare_exchange(0, f, Acquire, Relaxed);
+            first_world = FIRST_WORLD_FRAME.load(Relaxed);
+        } else {
+            return;
+        }
+    }
+    let trigger = budget / 100 * room_percent().saturating_sub(2).max(55);
+    let high = budget / 100 * 90;
+    if used < trigger || (used < high && crate::pool::texture_room() >= 96 << 20) {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let prev = LAST_MS.load(Relaxed);
+    if now_ms < prev.saturating_add(1_500) {
+        return;
+    }
+    if LAST_MS.compare_exchange(prev, now_ms, Acquire, Relaxed).is_err() {
+        return;
+    }
+    const MIN_BYTES: u64 = 64 << 10;
+    const TARGET_BYTES: u64 = 64 << 20;
+    const MAX_SLOTS: usize = 512;
+    const SCAN_WINDOW: usize = 16_384;
+    static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let boot_cutoff = first_world.saturating_add(60);
+    // Collect oldest placed bindless scene textures still pinned ONLY by slots.
+    let mut candidates: Vec<(u32, u64, usize)> = Vec::new();
+    let started = std::time::Instant::now();
+    {
+        let all = textures();
+        let start_at = CURSOR.load(Relaxed);
+        let mut scanned = 0usize;
+        let mut last_at = 0usize;
+        for &at in all.range(start_at..).take(SCAN_WINDOW) {
+            scanned += 1;
+            last_at = at;
+            // SAFETY: `all` holds `TEXTURES` lock.
+            let r = unsafe { &*(at as *const Resource) };
+            let used_stamp = r.host.used.load(Relaxed);
+            if used_stamp == 0
+                || !fills(&r.desc)
+                || !r.host.placed.load(Relaxed)
+                || !crate::host::long_ago(used_stamp, 15_000, 90)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else {
+                continue;
+            };
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            if host.bytes >= MIN_BYTES
+                && host.born > boot_cutoff
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) > 1
+            {
+                candidates.push((host.born, host.bytes, host.texture.as_raw() as usize));
+            }
+            if scanned.is_multiple_of(512) && started.elapsed().as_micros() >= 1_500 {
+                break;
+            }
+        }
+        CURSOR.store(if scanned == SCAN_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // Oldest born frame first (evicts regions the player left longest ago).
+    candidates.sort_unstable_by_key(|&(born, _, _)| born);
+    let mut targets = std::collections::HashSet::new();
+    let mut target_bytes = 0u64;
+    for (_, sz, raw) in candidates {
+        if targets.len() >= MAX_SLOTS || target_bytes >= TARGET_BYTES {
+            break;
+        }
+        if targets.insert(raw) {
+            target_bytes += sz;
+        }
+    }
+    let detached = crate::descriptor::evict_texture_slots(&targets);
+    if detached > 0 {
+        tracing::info!(
+            detached_slots = detached,
+            textures = targets.len(),
+            target_mb = target_bytes >> 20,
+            vram_used_mb = used >> 20,
+            vram_budget_mb = budget >> 20,
+            "bindless texture LRU: detached oldest scene slots to reclaim VRAM for current area"
+        );
+    }
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -2290,16 +2464,98 @@ pub(crate) fn let_go_idle() {
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Non-blocking census of live host-written render targets / depth / UAV textures
-/// (`!fills`): returns `(active_n, active_bytes, idle30_n, idle30_bytes, idle120_n, idle120_bytes)`.
+/// Evicts committed host-written render targets / UAVs that have been untouched
+/// for >= 60 s and >= 60 frames AND have zero bindless descriptor / command-list
+/// references (`Arc::strong_count == 1 && references == 1`). WDDM moves their
+/// backing store to RAM, freeing dedicated VRAM while preserving every pixel
+/// until `HostTexture::ensure_resident()` restores them on next use.
 #[cfg(windows)]
-pub(crate) fn target_idle_census() -> (u64, u64, u64, u64, u64, u64) {
+fn evict_idle_targets() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_TARGETS").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let prev = LAST_MS.load(Relaxed);
+    if now_ms < prev.saturating_add(5_000) {
+        return;
+    }
+    if LAST_MS.compare_exchange(prev, now_ms, Acquire, Relaxed).is_err() {
+        return;
+    }
+    let Some(host_dev) = crate::host::host() else {
+        return;
+    };
+    let all = textures();
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut evicted_now, mut bytes_now) = (0u64, 0u64);
+    for &at in targets.values() {
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: `all` holds the `TEXTURES` lock, preventing `Drop for Resource`.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !crate::host::long_ago(used, 60_000, 60) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        if host.filled || host.tiled.is_some() || host.bytes < (64 << 10) {
+            continue;
+        }
+        if !host.evicted.load(Relaxed)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1
+            && crate::host::evict_resource(&host_dev.device, &host.texture).is_ok()
+        {
+            host.evicted.store(true, Release);
+            EVICTED_TARGETS[0].fetch_add(1, Relaxed);
+            EVICTED_TARGETS[1].fetch_add(host.bytes, Relaxed);
+            evicted_now += 1;
+            bytes_now += host.bytes;
+        }
+        if let Some(t) = twin
+            && !t.colour.evicted.load(Relaxed)
+            && t.colour.bytes >= (64 << 10)
+            && std::sync::Arc::strong_count(&t.colour) == 1
+            && crate::host::references(&t.colour.texture) == 1
+            && crate::host::evict_resource(&host_dev.device, &t.colour.texture).is_ok()
+        {
+            t.colour.evicted.store(true, Release);
+            EVICTED_TARGETS[0].fetch_add(1, Relaxed);
+            EVICTED_TARGETS[1].fetch_add(t.colour.bytes, Relaxed);
+            evicted_now += 1;
+            bytes_now += t.colour.bytes;
+        }
+    }
+    if evicted_now > 0 {
+        tracing::info!(
+            evicted = evicted_now,
+            mb = bytes_now >> 20,
+            total_evicted_mb = EVICTED_TARGETS[1].load(Relaxed) >> 20,
+            "D3D12 Evict: paged out idle (>60s) render targets/UAVs to RAM"
+        );
+    }
+}
+
+/// Non-blocking census of live host-written render targets / depth / UAV textures
+/// (`!fills`): returns `(active_n, active_b, idle30_n, idle30_b, idle120_n, idle120_b, evicted_n, evicted_b, slotted_idle120_n, slotted_idle120_b)`.
+#[cfg(windows)]
+pub(crate) fn target_idle_census() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let all = textures();
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let (mut act_n, mut act_b) = (0u64, 0u64);
     let (mut i30_n, mut i30_b) = (0u64, 0u64);
     let (mut i120_n, mut i120_b) = (0u64, 0u64);
+    let (mut sl_n, mut sl_b) = (0u64, 0u64);
     for &at in targets.values() {
         if !all.contains(&at) {
             continue;
@@ -2323,12 +2579,27 @@ pub(crate) fn target_idle_census() -> (u64, u64, u64, u64, u64, u64) {
         } else if used == 0 || crate::host::long_ago(used, 120_000, 0) {
             i120_n += 1;
             i120_b += sz;
+            if !host.evicted.load(Relaxed) && crate::host::references(&host.texture) > 1 {
+                sl_n += 1;
+                sl_b += sz;
+            }
         } else if crate::host::long_ago(used, 30_000, 0) {
             i30_n += 1;
             i30_b += sz;
         }
     }
-    (act_n, act_b, i30_n, i30_b, i120_n, i120_b)
+    (
+        act_n,
+        act_b,
+        i30_n,
+        i30_b,
+        i120_n,
+        i120_b,
+        EVICTED_TARGETS[0].load(Relaxed),
+        EVICTED_TARGETS[1].load(Relaxed),
+        sl_n,
+        sl_b,
+    )
 }
 
 /// For the memory line: the host copies the sweep never lets go
@@ -2488,6 +2759,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            born: crate::frame::current() as u32,
         }
     }
 
@@ -2513,14 +2786,42 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            born: crate::frame::current() as u32,
+        }
+    }
+
+    /// Ensures this texture is resident in VRAM if it was evicted while idle.
+    pub(crate) fn ensure_resident(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        if !self.evicted.load(Relaxed) {
+            return;
+        }
+        if self.evicted.swap(false, AcqRel) {
+            if let Some(host) = crate::host::host() {
+                if let Err(e) = crate::host::make_resident_always(&host.device, &self.texture) {
+                    tracing::warn!(error = %e, bytes = self.bytes, "failed to MakeResident evicted target");
+                }
+            }
+            EVICTED_TARGETS[0].fetch_sub(1, Relaxed);
+            EVICTED_TARGETS[1].fetch_sub(self.bytes, Relaxed);
         }
     }
 }
+
+/// Currently evicted idle render targets / UAVs: `(count, bytes)`.
+#[cfg(windows)]
+static EVICTED_TARGETS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if *self.evicted.get_mut() {
+            EVICTED_TARGETS[0].fetch_sub(1, Relaxed);
+            EVICTED_TARGETS[1].fetch_sub(self.bytes, Relaxed);
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
@@ -2595,6 +2896,13 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+#[cfg(windows)]
+enum HostTex {
+    Made(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
+    Deferred,
+    Refused,
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2602,7 +2910,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> HostTex {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2614,13 +2922,15 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> HostTex {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return HostTex::Refused;
     }
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else {
+        return HostTex::Refused;
+    };
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2671,23 +2981,34 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    let allow_new = ALLOW_NEW_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        match unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+                allow_new,
             )
+        } {
+            crate::pool::PoolOutcome::Made(t) => {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                });
+                return HostTex::Made(t);
+            }
+            crate::pool::PoolOutcome::NoBudget => return HostTex::Deferred,
+            crate::pool::PoolOutcome::Fallback => {}
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some(t);
+    }
+    if !reserved && fills(desc) && !allow_new {
+        return HostTex::Deferred;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2738,7 +3059,10 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    match texture {
+        Some(t) => HostTex::Made(t),
+        None => HostTex::Refused,
+    }
 }
 
 /// The host copy of title texture `this` if it is made and was made
