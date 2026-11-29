@@ -37,6 +37,12 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
 }
 
+/// Whether constant buffers are read as raw `ByteAddressBuffer` SRVs directly
+/// in their primary descriptor slot on hosts without raw twins (NVIDIA 1M cap).
+pub(crate) fn raw_primary() -> bool {
+    victory_shader::emit::constants_raw_primary()
+}
+
 /// Whether a table's constant buffer in title memory in place is given to the
 /// card where it is (on with the port; `VICTORY_PORT_CBV_PLACE=0`: copied as
 /// before, and read through the raw twin all the same). With
@@ -90,8 +96,9 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
+    let mode = if raw_primary() { "2/raw-primary" } else { "1" };
     tracing::info!(
-        "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
+        "renderer port 5 (VICTORY_PORT_CBV={mode}) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
          no step at submission); copied as before: {:.0} not in place, {:.0} unaligned ({:.0} on 16B); {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,

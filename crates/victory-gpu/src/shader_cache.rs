@@ -86,12 +86,24 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // So is whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
-        if victory_shader::emit::constants_raw() {
+        // Renderer port 5 (`VICTORY_PORT_CBV=1` or `2`): constant buffers read
+        // as raw bytes (`2`/`raw` also enables primary-slot raw CBVs on hosts
+        // without raw twins such as NVIDIA 1M-view GPUs).
+        if victory_shader::emit::constants_raw_primary() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=2");
+        } else if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
         bytes
@@ -115,10 +127,43 @@ pub(crate) fn translation() -> [u8; 32] {
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
     let misses = MISSES.load(Ordering::Relaxed);
     host_shader(container)?;
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
+}
+
+/// Thread-accurate offline precompile: returns `Ok(true)` if `container` was
+/// already present in the shader cache, `Ok(false)` if freshly translated from
+/// Xbox RDNA to PC DXIL and stored on disk.
+pub(crate) fn precompile_exact(container: &[u8]) -> Result<bool, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        translate(container)?;
+        return Ok(false);
+    };
+    let build = build();
+    let input = [&build[..], container].concat();
+    let converter = Translate {
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    let path = cache
+        .get_or_convert(&converter, &input)
+        .map_err(|e| format!("{e:#}"))?;
+    if !converter.ran.load(Ordering::Relaxed) {
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 16) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        }
+        let _ = std::fs::remove_file(&path);
+        cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok(false)
 }
 
 /// The translation of a console shader container, from the cache when

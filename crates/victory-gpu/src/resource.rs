@@ -2410,11 +2410,10 @@ pub(crate) fn let_go_idle() {
     // avoids repeating empty sweeps every submission under heavy load.
     const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_500;
     const PRESSURE_SWEEP_WINDOW: usize = 16_384;
-    const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
+    let pressure_max_lock_checks: usize = if aggressive { 4_096 } else { 2_048 };
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
-    // Strict per-sweep wall-clock budget (2.5 ms): prevents 80-160+ ms submit
-    // thread freezes across BOTH candidate collection and retirement.
-    const MAX_SWEEP_US: u128 = 2_500;
+    // Strict per-sweep wall-clock budget (4 ms async on <=6 GiB aggressive, 2.5 ms otherwise).
+    let max_sweep_us: u128 = if aggressive { 4_000 } else { 2_500 };
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static LAST_EMPTY_PRESSURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2455,7 +2454,7 @@ pub(crate) fn let_go_idle() {
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, idle_frames) {
                 by_age.push((used & 0xffff_ffff, at));
             }
-            if pressure_scanned.is_multiple_of(512) && began.elapsed().as_micros() >= MAX_SWEEP_US / 2 {
+            if pressure_scanned.is_multiple_of(512) && began.elapsed().as_micros() >= max_sweep_us / 2 {
                 budget_hit = true;
                 break;
             }
@@ -2481,10 +2480,10 @@ pub(crate) fn let_go_idle() {
     let mut looked = 0;
     let mut lock_checks = 0usize;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+        if bytes >= most || (most != u64::MAX && lock_checks >= pressure_max_lock_checks) {
             break;
         }
-        if !whole && lock_checks > 0 && lock_checks.is_multiple_of(32) && began.elapsed().as_micros() >= MAX_SWEEP_US {
+        if !whole && lock_checks > 0 && lock_checks.is_multiple_of(32) && began.elapsed().as_micros() >= max_sweep_us {
             if part == PART {
                 FROM.store(at, Relaxed);
             }
@@ -2566,7 +2565,7 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
-    evict_idle_targets();
+    evict_idle_targets(memory);
     evict_bindless_lru(memory);
 }
 
@@ -2714,17 +2713,50 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// references (`Arc::strong_count == 1 && references == 1`). WDDM moves their
 /// backing store to RAM, freeing dedicated VRAM while preserving every pixel
 /// until `HostTexture::ensure_resident()` restores them on next use.
+/// Pressure-aware render-target/UAV eviction policy `(idle_ms, idle_frames, interval_ms)`.
+/// Under high VRAM pressure (`>= room_pct - 2%`), pages out cold unslotted RTs after 5 s
+/// instead of waiting 60 s, reclaiming hundreds of MiB without visual glitches (every byte
+/// is preserved in WDDM backing store and restored via `ensure_resident()` on reuse).
 #[cfg(windows)]
-fn evict_idle_targets() {
+fn target_evict_policy(memory: Option<[u64; 4]>, room_pct: u64, override_ms: Option<u64>) -> (u64, u64, u64) {
+    if let Some(ms) = override_ms {
+        let ms = ms.clamp(2_000, 300_000);
+        let frames = (ms / 1_000).clamp(8, 60);
+        let interval = (ms / 3).clamp(1_000, 5_000);
+        return (ms, frames, interval);
+    }
+    let pct = memory
+        .and_then(|[budget, used, ..]| (budget > 0).then(|| (u128::from(used) * 100 / u128::from(budget)) as u64))
+        .unwrap_or(0);
+    let urgent = room_pct.saturating_sub(2).clamp(60, 92);
+    let elevated = room_pct.saturating_sub(6).clamp(55, 88);
+    if pct >= urgent {
+        (5_000, 16, 1_500)
+    } else if pct >= elevated {
+        (15_000, 30, 2_500)
+    } else {
+        (60_000, 60, 5_000)
+    }
+}
+
+#[cfg(windows)]
+fn evict_idle_targets(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_TARGETS").is_none_or(|v| v != "0")) {
         return;
     }
+    static OVERRIDE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_ms = *OVERRIDE_MS.get_or_init(|| {
+        std::env::var("VICTORY_EVICT_TARGETS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    let (idle_ms, idle_frames, interval_ms) = target_evict_policy(memory, room_percent(), override_ms);
     static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let prev = LAST_MS.load(Relaxed);
-    if now_ms < prev.saturating_add(5_000) {
+    if now_ms < prev.saturating_add(interval_ms) {
         return;
     }
     if LAST_MS.compare_exchange(prev, now_ms, Acquire, Relaxed).is_err() {
@@ -2743,7 +2775,7 @@ fn evict_idle_targets() {
         // SAFETY: `all` holds the `TEXTURES` lock, preventing `Drop for Resource`.
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !crate::host::long_ago(used, 60_000, 60) {
+        if used == 0 || !crate::host::long_ago(used, idle_ms, idle_frames) {
             continue;
         }
         let Ok(made) = r.host.made.try_lock() else {
@@ -2784,8 +2816,9 @@ fn evict_idle_targets() {
         tracing::info!(
             evicted = evicted_now,
             mb = bytes_now >> 20,
+            idle_s = idle_ms / 1_000,
             total_evicted_mb = EVICTED_TARGETS[1].load(Relaxed) >> 20,
-            "D3D12 Evict: paged out idle (>60s) render targets/UAVs to RAM"
+            "D3D12 Evict: paged out idle render targets/UAVs to RAM"
         );
     }
 }
@@ -5525,6 +5558,16 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(placed_bytes_from(&junk, first).is_some());
         }
         assert_eq!(PLACED_SIZES.with(|k| k.borrow().len()), known);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn target_evict_policy_scales_with_vram_pressure() {
+        let budget = 5_000u64 << 20;
+        assert_eq!(target_evict_policy(Some([budget, budget * 70 / 100, 0, 0]), 88, None), (60_000, 60, 5_000));
+        assert_eq!(target_evict_policy(Some([budget, budget * 83 / 100, 0, 0]), 88, None), (15_000, 30, 2_500));
+        assert_eq!(target_evict_policy(Some([budget, budget * 90 / 100, 0, 0]), 88, None), (5_000, 16, 1_500));
+        assert_eq!(target_evict_policy(Some([budget, budget * 90 / 100, 0, 0]), 88, Some(10_000)), (10_000, 10, 3_333));
     }
 
     #[cfg(all(windows, feature = "diagnostics"))]

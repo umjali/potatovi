@@ -57,6 +57,19 @@ pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// Fingerprint contribution for `victory warm`: pipelines compiled with
+/// different static-sampler creation order cannot be reused by the driver.
+pub(crate) fn order() -> Vec<u8> {
+    if !on() {
+        return Vec::new();
+    }
+    let mut bytes = b"static samplers in one order, made first\n".to_vec();
+    if let Some(listed) = DIR.get().and_then(|d| std::fs::read(d.join(FILE)).ok()) {
+        bytes.extend(listed);
+    }
+    bytes
+}
+
 /// Creates all persisted static samplers in their saved order right after
 /// D3D12 device creation, before any pipeline or upscaler creates samplers.
 pub(crate) fn prime(device: &ID3D12Device) {

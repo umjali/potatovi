@@ -144,6 +144,14 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Translate all raw Xbox RDNA shaders in known-shaders.bin to PC DXIL
+        /// offline across all CPU cores (no driver pipeline compilation).
+        #[arg(long)]
+        shaders_only: bool,
+        /// Populate and save host-pipelines.bin (native GPU SASS library) for
+        /// early + slow pipelines so the title loads them directly at startup.
+        #[arg(long)]
+        library: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -249,7 +257,15 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, shaders_only, library, these } => {
+            if shaders_only {
+                warm::shaders_only(jobs)
+            } else if library {
+                warm::into_library(jobs)
+            } else {
+                warm::run(jobs, limit, again, used, these)
+            }
+        }
         Command::Run {
             exe,
             unimplemented,

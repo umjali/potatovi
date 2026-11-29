@@ -97,6 +97,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -188,21 +190,44 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`constants_raw_primary`].
+    pub(crate) static CONSTANTS_RAW_PRIMARY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
-/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
-/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
-/// constant buffer view cannot take) instead of a copy made at every submission. The host's
-/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
-/// the translation: the shader cache keys on the switch.
+/// Renderer port 5 (`VICTORY_PORT_CBV=1` or `2`; off by default): constant buffers are read as raw
+/// bytes, a table's through the raw twin of its slot ([`raw_views`]), or directly in its primary
+/// slot when `VICTORY_PORT_CBV=2` / `raw` ([`constants_raw_primary`]), and a root one as a root
+/// SRV, so the host can give the card the title's bytes where they are (16-byte aligned, which a
+/// constant buffer view cannot take) instead of a copy made at every submission. Part of the
+/// translation: the shader cache keys on the switch.
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PORT_CBV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "2" | "raw"))
+    })
+}
+
+/// Whether table and resource-heap constant buffers are read as raw `ByteAddressBuffer` SRVs
+/// directly from their primary descriptor slot (`VICTORY_PORT_CBV=2` or `raw`), enabling
+/// zero-copy 16-byte-aligned CBVs even on hosts capped at 1M shader-visible views (NVIDIA,
+/// where [`raw_views`] is 0).
+pub fn constants_raw_primary() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_PRIMARY_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PORT_CBV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "2" | "raw"))
+    })
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

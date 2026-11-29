@@ -3342,6 +3342,35 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        if self.twin(index).is_none() && crate::port_cbv::raw_primary() {
+            // SAFETY: a live buffer that holds the range.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu.saturating_sub(base);
+            let bytes = u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) & !3;
+            if bytes > 0 {
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: offset / 4,
+                            NumElements: (bytes / 4) as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: slot of our heap; range lies in live buffer.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index)) };
+            } else {
+                null_buffer_view(self.at(index));
+            }
+            self.put(index);
+            self.twin_made(index, false);
+            self.keep(index, holds.then(|| buffer.clone()));
+            return;
+        }
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
@@ -3390,10 +3419,42 @@ impl HostHeap {
             return false;
         };
         let Some(twin) = self.twin(index) else {
-            // Hosts capped at 1M shader-visible views (NVIDIA) have no raw twins,
-            // so translated shaders read table CBVs as standard D3D12 CBVs from
-            // slot `index`. Bind in-place whenever the Port 1 address is 256-byte
-            // aligned and fits in the buffer (zero CPU copy, zero scratch upload).
+            // Hosts capped at 1M shader-visible views (NVIDIA) have no raw twins.
+            // With `VICTORY_PORT_CBV=2` (`raw_primary`), translated shaders read
+            // table/heap CBVs as raw `ByteAddressBuffer` SRVs directly in slot
+            // `index`, unlocking zero-copy 16-byte alignment on NVIDIA.
+            if crate::port_cbv::raw_primary() {
+                if !crate::port_cbv::raw_ok(offset) {
+                    return false;
+                }
+                let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+                if bytes == 0 {
+                    return false;
+                }
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: offset / 4,
+                            NumElements: (bytes / 4) as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: slot of our heap; range lies inside live buffer.
+                unsafe {
+                    host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index));
+                    self.put(index);
+                }
+                self.twin_made(index, false);
+                self.keep(index, Some(buffer.clone()));
+                return true;
+            }
+            // Standard `VICTORY_PORT_CBV=1` on NVIDIA: shaders read table CBVs as
+            // standard D3D12 CBVs from slot `index` (requires 256-byte alignment).
             let need = constant_bytes(size);
             if need == 0 || !gpu.is_multiple_of(256) || u64::from(need) > width - offset {
                 return false;
@@ -4600,6 +4661,28 @@ fn constant_twinned(
     let bytes = u64::from(constant_bytes(size)).min(room) & !3;
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
     unsafe {
+        if twin.is_none() && crate::port_cbv::raw_primary() {
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: offset / 4,
+                        NumElements: (bytes / 4) as u32,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            if bytes == 0 {
+                null_buffer_view(at);
+            } else {
+                host.device.CreateShaderResourceView(buffer, Some(&raw), at);
+            }
+            crate::port_cbv::twinned();
+            return true;
+        }
         host.device.CreateConstantBufferView(Some(&cbv), at);
         if let Some(twin) = twin {
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {

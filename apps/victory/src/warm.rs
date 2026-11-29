@@ -32,8 +32,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         return make(&dir, &these);
     }
     let began = Instant::now();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
+    // The driver keeps what is made here by program path: made by another copy of
+    // this program, a pipeline is not made for this one.
+    let fingerprint = {
+        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let mut h = blake3::Hasher::new();
+        h.update(known::fingerprint().as_bytes());
+        h.update(program.as_bytes());
+        h.finalize().to_hex()[..16].to_owned()
+    };
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -148,6 +157,88 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    Ok(())
+}
+
+/// Offline bulk converter: translates EVERY raw Xbox RDNA shader recorded in
+/// `known-shaders.bin` into optimized PC DXIL SM 6.6 across all CPU cores,
+/// writing them straight to `cache/shaders/` so runtime RDNA->DXIL translation
+/// never happens again for known shaders.
+pub fn shaders_only(jobs: Option<usize>) -> Result<()> {
+    let dir = folder()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let shaders_dir = dir.with_file_name("shaders");
+    known::use_translations(shaders_dir);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = jobs.unwrap_or(cores).max(1);
+    let began = Instant::now();
+    println!(
+        "RDNA -> PC DXIL offline conversion: scanning {} on {threads} threads...",
+        dir.join("known-shaders.bin").display()
+    );
+    let [total, translated, cached, failed] = known::translate_all_shaders(&dir, threads, |done, total, tr, ca, fa| {
+        let elapsed = began.elapsed().as_secs_f64().max(0.001);
+        let pct = (done as f64 * 100.0) / (total.max(1) as f64);
+        let rate = done as f64 / elapsed;
+        println!(
+            "[{pct:5.1}%] {done} / {total} shaders | +{tr} converted, {ca} cached, {fa} unsupported | {rate:.0}/s ({elapsed:.1}s)"
+        );
+    });
+    let elapsed = began.elapsed().as_secs_f64().max(0.001);
+    println!(
+        "RDNA -> PC DXIL complete: {total} total ({translated} converted now, {cached} already cached, {failed} unsupported) in {elapsed:.1} s ({:.0} shaders/s)",
+        total as f64 / elapsed
+    );
+    Ok(())
+}
+
+/// Populates and saves `host-pipelines.bin` (native GPU SASS pipeline library)
+/// for all early (gameplay-used) and slow pipelines so the title loads them
+/// directly at startup with zero compilation or translation.
+pub fn into_library(jobs: Option<usize>) -> Result<()> {
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    known::use_library(cfg.cache_subdir("shaders")?);
+    let keys = known::keys(&dir);
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early: HashSet<&str> = early.lines().collect();
+    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
+    println!("into the pipeline library: {} pipelines (early and slow), {threads} threads", all.len());
+    let began = Instant::now();
+    let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
+            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            s.spawn(move || {
+                known::make(dir, &these, |_, came| {
+                    let Some((_, there)) = came else { return };
+                    made.fetch_add(usize::from(there), Ordering::Relaxed);
+                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == total || n.is_multiple_of(500) {
+                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                    }
+                });
+            });
+        }
+    });
+    known::keep_library();
+    println!(
+        "{} of {} saved to host-pipelines.bin in {:.0} s",
+        made.load(Ordering::Relaxed),
+        all.len(),
+        began.elapsed().as_secs_f64()
     );
     Ok(())
 }

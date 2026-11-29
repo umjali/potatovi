@@ -122,7 +122,7 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_RIPE_BLOCKS              = "2"
     $env:VICTORY_WINDOW_KB                = "4096"
     $env:VICTORY_WINDOW_TAILS             = "0"
-    $env:VICTORY_WINDOWS_BAR_MB           = "384"
+    $env:VICTORY_WINDOWS_BAR_MB           = "0"
     $env:VICTORY_KEEP_SNAPSHOTS_MB        = "64"
     $env:VICTORY_AUTO_WARM                = "1"
     $env:VICTORY_RT_MISS                  = "1"
@@ -144,6 +144,8 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_INPLACE_VIEWS            = "1"
     $env:VICTORY_INPLACE_CHUNK_KB         = "2048"
     $env:VICTORY_INPLACE_MB               = "512"
+    $env:VICTORY_PORT_CBV                 = "2"
+    $env:VICTORY_EARLY_DEPTH              = "1"
     $env:VICTORY_SHOW_AFTER               = "1"
     $env:VICTORY_ASYNC_SUBMIT             = "0"
     $env:VICTORY_AMBIENT                  = "0.8"
@@ -161,9 +163,9 @@ function Set-NvidiaCoreFlags {
     $env:VICTORY_TITLE_PRIORITIES         = "0"
     $env:VICTORY_OWN_UPSCALER             = "1"
     $env:VICTORY_VSYNC                    = "0"
-    $env:VICTORY_CARD_BUFFERS_MB          = "384"
-    $env:VICTORY_MEMORY_CARD_MB           = "384"
-    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "512"
+    $env:VICTORY_CARD_BUFFERS_MB          = "128"
+    $env:VICTORY_MEMORY_CARD_MB           = "64"
+    $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "384"
     $env:VICTORY_KEEP_SHOWN               = "2"
     $env:VICTORY_CARD_WINDOWS_MB          = "0"
     $env:VICTORY_SCRATCH_SPARE_MB         = "192"
@@ -247,7 +249,7 @@ $nowStr  = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
 $banner = New-Object System.Collections.Generic.List[string]
 $banner.Add("========================================================================")
-$banner.Add(" PotatoVI v9.15.0 (ZERO-COPY IN-PLACE + ICONIC NVIDIA TURBO + 16GB COMMIT GUARD) - Start: $nowStr")
+$banner.Add(" PotatoVI v9.16.0 (EARLY-Z + NVIDIA 16B RAW CBVS + VRAM PRESSURE EVICT + OFFLINE DXIL/SASS) - Start: $nowStr")
 $banner.Add(" Profile: $($EffectiveProfile.ToUpper()) | Console: $EffectiveConsole | DynSlots: $($env:VICTORY_DYNAMIC_SLOTS)")
 $banner.Add(" Binary:  $Exe ($($exeItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) | SHA256: $exeHash)")
 $banner.Add(" Active VICTORY_* variables:")

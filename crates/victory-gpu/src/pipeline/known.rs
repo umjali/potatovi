@@ -207,13 +207,114 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
+    super::samplers::use_folder(dir.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// The translations and the host pipeline library of a run are in the cache
+/// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
+/// that library, which runs load at their start.
+pub fn use_library(shaders: PathBuf) {
+    let pipelines = shaders.with_file_name("pipelines");
+    super::samplers::use_folder(pipelines.clone());
+    super::library::use_pipeline_cache(pipelines);
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// Writes the library [`use_library`] filled.
+pub fn keep_library() {
+    super::library::save(true);
+}
+
+/// Translates every raw Xbox RDNA shader stored in `known-shaders.bin` into
+/// PC DXIL SM 6.6 in parallel across `jobs` threads and stores them in the
+/// active shader cache (`use_translations` must be called first).
+///
+/// Returns `[total, translated_now, already_cached, failed]`.
+pub fn translate_all_shaders(
+    dir: &Path,
+    jobs: usize,
+    progress: impl Fn(usize, usize, usize, usize, usize) + Sync,
+) -> [usize; 4] {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    // Initialize host D3D12 device and view-heap limits so `host_settings()`
+    // matches live gameplay 100% bit-for-bit.
+    let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
+    let mut places: Vec<(u64, u32)> = Vec::new();
+    walk_shaders(dir, |_, _, at, len| {
+        places.push((at, len));
+    });
+    let total = places.len();
+    if total == 0 {
+        return [0; 4];
+    }
+    let path = dir.join(SHADERS);
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let translated = AtomicUsize::new(0);
+    let cached = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let threads = jobs.max(1).min(total);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let places = &places;
+            let path = &path;
+            let next = &next;
+            let done = &done;
+            let translated = &translated;
+            let cached = &cached;
+            let failed = &failed;
+            let progress = &progress;
+            s.spawn(move || {
+                let Ok(mut file) = std::fs::File::open(path) else { return };
+                let mut buf = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(&(at, len)) = places.get(i) else { break };
+                    buf.resize(len as usize, 0);
+                    if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut buf).is_err() {
+                        failed.fetch_add(1, Relaxed);
+                    } else {
+                        match crate::shader_cache::precompile_exact(&buf) {
+                            Ok(true) => {
+                                cached.fetch_add(1, Relaxed);
+                            }
+                            Ok(false) => {
+                                translated.fetch_add(1, Relaxed);
+                            }
+                            Err(_) => {
+                                failed.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                    let n = done.fetch_add(1, Relaxed) + 1;
+                    if n == total || n.is_multiple_of(500) {
+                        progress(
+                            n,
+                            total,
+                            translated.load(Relaxed),
+                            cached.load(Relaxed),
+                            failed.load(Relaxed),
+                        );
+                    }
+                }
+            });
+        }
+    });
+    [
+        total,
+        translated.load(Relaxed),
+        cached.load(Relaxed),
+        failed.load(Relaxed),
+    ]
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
