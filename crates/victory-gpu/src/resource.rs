@@ -2333,10 +2333,14 @@ pub(crate) fn let_go_idle() {
 #[cfg(windows)]
 static FIRST_WORLD_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Under VRAM pressure on <=6 GiB GPUs (`VICTORY_BINDLESS_LRU`, on by default
-/// unless `0`), detaches the oldest non-boot, non-tabled bindless scene texture
-/// slots so `let_go_idle` can actually free old-region VRAM when the player
-/// travels to a new area (pier/island/interior).
+/// Experimental opt-in bindless slot LRU (`VICTORY_BINDLESS_LRU=1`; **OFF by
+/// default**): detaches the oldest non-boot, non-tabled bindless scene texture
+/// slots under VRAM pressure.
+///
+/// Kept opt-in because pure GPU-bindless materials (such as character skin or
+/// environment lightmaps indexed from material buffers) are invisible to
+/// CPU-side draw/table tracking — detaching them turns live on-screen surfaces
+/// permanently black until GPU-side sampler visibility feedback exists.
 #[cfg(windows)]
 fn evict_bindless_lru(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
@@ -2347,15 +2351,13 @@ fn evict_bindless_lru(memory: Option<[u64; 4]>) {
     if budget == 0 {
         return;
     }
-    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let on = match *MODE.get_or_init(|| match std::env::var("VICTORY_BINDLESS_LRU").ok().as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }) {
-        Some(v) => v,
-        None => budget <= (6 << 30),
-    };
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *MODE.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_BINDLESS_LRU").ok().as_deref().map(str::trim),
+            Some("1")
+        )
+    });
     if !on {
         return;
     }
