@@ -1728,13 +1728,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    // If our pooled texture heaps already hold >= 16 MiB of free reusable holes,
+    // allow new textures (e.g. entering a new region / island sand) to reuse
+    // those pre-allocated slots at ZERO net new VRAM cost, even while total
+    // VRAM sits above `room_percent()`. Only enforce the % ceiling when a new
+    // D3D12 heap block would need to be allocated.
+    let pool_free = crate::pool::texture_room();
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            if pool_free >= 16 << 20 && u128::from(used) * 100 < u128::from(budget) * 99 {
+                return true;
+            }
+            used.saturating_sub(pool_free) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
@@ -2107,10 +2116,13 @@ pub(crate) fn let_go_idle() {
             let effective = used.saturating_sub(room_credit)
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, effective)
+            let aggressive = crate::host::evict_aggressive(budget);
+            crate::host::vram_keep_for(budget, effective, room_percent(), aggressive)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let aggressive = memory.is_some_and(|[budget, ..]| crate::host::evict_aggressive(budget));
+    let idle_frames = if aggressive { 8 } else { IDLE_FRAMES };
     // Bounded pressured sweep (from RAZDA4A f8bbae33): eliminates 500+ ms
     // full-table eviction spikes over 100k+ resident bound-slot textures and
     // avoids repeating empty sweeps every submission under heavy load.
@@ -2118,6 +2130,9 @@ pub(crate) fn let_go_idle() {
     const PRESSURE_SWEEP_WINDOW: usize = 16_384;
     const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
+    // Strict per-sweep wall-clock budget (2.5 ms): prevents 80-160+ ms submit
+    // thread freezes across BOTH candidate collection and retirement.
+    const MAX_SWEEP_US: u128 = 2_500;
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static LAST_EMPTY_PRESSURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2129,7 +2144,7 @@ pub(crate) fn let_go_idle() {
         let last_idle = LAST_EMPTY_IDLE_MS.load(Relaxed);
         if last_empty != 0
             && idle_ms >= last_idle
-            && now_sweep < last_empty.saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS)
+            && now_sweep < last_empty.saturating_add(if aggressive { 1_000 } else { EMPTY_PRESSURE_SWEEP_COOLDOWN_MS })
         {
             return;
         }
@@ -2138,6 +2153,7 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let began = std::time::Instant::now();
     let all = textures();
     let full_len = all.len();
     // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
@@ -2147,26 +2163,27 @@ pub(crate) fn let_go_idle() {
     if most != u64::MAX {
         let pfrom = PRESSURE_FROM.load(Relaxed);
         let mut last_at = 0usize;
+        let mut budget_hit = false;
         for &at in all.range(pfrom..).take(PRESSURE_SWEEP_WINDOW) {
             pressure_scanned += 1;
             last_at = at;
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, idle_frames) {
                 by_age.push((used & 0xffff_ffff, at));
             }
+            if pressure_scanned.is_multiple_of(512) && began.elapsed().as_micros() >= MAX_SWEEP_US / 2 {
+                budget_hit = true;
+                break;
+            }
         }
-        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+        PRESSURE_FROM.store(if budget_hit || pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    // Strict per-sweep wall-clock budget (2.5 ms): prevents 100-160+ ms submit
-    // thread freezes when retiring hundreds of D3D12 textures at once, while
-    // smoothly amortizing eviction across consecutive frames.
-    const MAX_SWEEP_US: u128 = 2_500;
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2181,7 +2198,6 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let mut lock_checks = 0usize;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
@@ -2201,7 +2217,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, idle_frames) || crate::texture::host_wrote(at) {
             continue;
         }
         lock_checks += 1;
@@ -2212,7 +2228,7 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -2273,6 +2289,47 @@ pub(crate) fn let_go_idle() {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Non-blocking census of live host-written render targets / depth / UAV textures
+/// (`!fills`): returns `(active_n, active_bytes, idle30_n, idle30_bytes, idle120_n, idle120_bytes)`.
+#[cfg(windows)]
+pub(crate) fn target_idle_census() -> (u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = textures();
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut act_n, mut act_b) = (0u64, 0u64);
+    let (mut i30_n, mut i30_b) = (0u64, 0u64);
+    let (mut i120_n, mut i120_b) = (0u64, 0u64);
+    for &at in targets.values() {
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: `all` holds the `TEXTURES` lock, preventing `Drop for Resource`.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        let Ok(made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let mut sz = host.bytes;
+        if let Some(t) = twin {
+            sz += t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
+        }
+        if used != 0 && !crate::host::long_ago(used, 5_000, 0) {
+            act_n += 1;
+            act_b += sz;
+        } else if used == 0 || crate::host::long_ago(used, 120_000, 0) {
+            i120_n += 1;
+            i120_b += sz;
+        } else if crate::host::long_ago(used, 30_000, 0) {
+            i30_n += 1;
+            i30_b += sz;
+        }
+    }
+    (act_n, act_b, i30_n, i30_b, i120_n, i120_b)
+}
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the

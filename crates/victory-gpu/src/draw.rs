@@ -2450,9 +2450,10 @@ impl State {
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
+                        // goes on, within a count/time cap so unmapped slots
+                        // from previous regions are still found and freed.
                         host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                        if refused > 2048 || began.elapsed() > std::time::Duration::from_millis(4) {
                             break;
                         }
                     } else if refused > 256 {

@@ -129,10 +129,9 @@ fn staging_spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Milliseconds until a piece given back is used again. (It was three
-/// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Milliseconds until a piece given back is used again (1.0 s: safely past any
+/// in-flight GPU work while returning freed 4 MiB / 16 MiB blocks 2.5x faster).
+const REST: u64 = 1000;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -443,6 +442,18 @@ pub(crate) fn texture_blocks_total_bytes() -> u64 {
         sm.blocks() as u64 * sm.bsize()
     };
     large + small
+}
+
+/// MiB held in the small (4 MiB) texture pool.
+pub(crate) fn small_blocks_mb() -> u64 {
+    let mut sm = lock(&SMALL_TEXTURES);
+    (sm.blocks() as u64 * sm.bsize()) >> 20
+}
+
+/// MiB held in the large (16 MiB) texture pool.
+pub(crate) fn large_blocks_mb() -> u64 {
+    let mut tex = lock(&TEXTURES);
+    (tex.blocks() as u64 * tex.bsize()) >> 20
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

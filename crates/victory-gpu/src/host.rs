@@ -162,6 +162,47 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// Aggressive VRAM eviction mode (`VICTORY_EVICT_AGGRESSIVE=1`, or default on
+/// `<= 6 GiB` GPUs unless explicitly `0`): aligns eviction directly to
+/// `VICTORY_TEXTURE_ROOM_PERCENT` instead of waiting until 88% / 10 minutes
+/// (which deadlocked against `room_percent=80` and starved new region textures).
+pub(crate) fn evict_aggressive(budget: u64) -> bool {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_EVICT_AGGRESSIVE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => budget > 0 && budget <= (6 << 30),
+    }
+}
+
+/// Eviction `(idle_ms, bytes_to_free)` aligned to `room_pct` when aggressive
+/// eviction is enabled, eliminating the deadlock where `room()` blocked at 80%
+/// while `vram_keep()` waited until 88% and stopped at 85%.
+pub(crate) fn vram_keep_for(budget: u64, used: u64, room_pct: u64, aggressive: bool) -> (u64, u64) {
+    if !aggressive {
+        return vram_keep(budget, used);
+    }
+    const CALM_MS: u64 = 30_000;
+    const PROACTIVE_MS: u64 = 2_500;
+    const URGENT_MS: u64 = 1_000;
+    if budget == 0 {
+        return (PROACTIVE_MS, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    let target = room_pct.saturating_sub(6).clamp(55, 88);
+    let warn = room_pct.saturating_sub(2).clamp(60, 92);
+    if used < share(target) {
+        (CALM_MS, u64::MAX)
+    } else if used < share(warn) {
+        (PROACTIVE_MS, used - share(target))
+    } else {
+        (URGENT_MS, used - share(target))
+    }
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -9609,12 +9650,14 @@ impl Meter {
                 let (buffers, twins) = crate::shadow::card_bytes();
                 let card = host().and_then(|h| h.video_memory()).unwrap_or_default();
                 tracing::info!(
-                    "the card's memory by kind: {} MB in use of a budget of {} MB; textures the title fills {} alive {} MB                      (in blocks {} MB, {} MB of the blocks free), their levels given on demand {} MB; textures the host renders                      to or writes {} alive {} MB; card copies of title buffers {} MB and their before twins {} MB; since the                      start {} textures the title fills let go as idle ({} MB)",
+                    "the card's memory by kind: {} MB in use of a budget of {} MB; textures the title fills {} alive {} MB (in blocks {} MB [4M: {} MB, 16M: {} MB], {} MB of the blocks free), their levels given on demand {} MB; textures the host renders to or writes {} alive {} MB; card copies of title buffers {} MB and their before twins {} MB; since the start {} textures the title fills let go as idle ({} MB)",
                     mb(card[1]),
                     mb(card[0]),
                     kinds[0],
                     mb(kinds[1]),
                     mb(crate::pool::texture_blocks_total_bytes()),
+                    crate::pool::small_blocks_mb(),
+                    crate::pool::large_blocks_mb(),
                     mb(crate::pool::texture_room()),
                     mb(crate::tiles::given_total()),
                     textures.saturating_sub(kinds[0]),
@@ -9623,6 +9666,13 @@ impl Meter {
                     mb(twins),
                     kinds[2],
                     mb(kinds[3]),
+                );
+                let (act_n, act_b, i30_n, i30_b, i120_n, i120_b) = crate::resource::target_idle_census();
+                tracing::info!(
+                    "host render targets & UAVs idle census: active(<5s) {act_n} ({} MB), idle(>30s) {i30_n} ({} MB), idle(>120s) {i120_n} ({} MB)",
+                    mb(act_b),
+                    mb(i30_b),
+                    mb(i120_b),
                 );
             }
             {
@@ -11516,7 +11566,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
+        use super::{vram_keep, vram_keep_for};
         let gib = 1 << 30;
         assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down to 85 %.
@@ -11524,6 +11574,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!((ms, bytes), (5_000, 5 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+        // Aggressive mode tracks room_pct (80% -> target 74%, warn 78%).
+        assert_eq!(vram_keep_for(100 * gib, 70 * gib, 80, true).0, 30_000);
+        assert_eq!(vram_keep_for(100 * gib, 76 * gib, 80, true), (2_500, 2 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 82 * gib, 80, true), (1_000, 8 * gib));
     }
 
     #[test]

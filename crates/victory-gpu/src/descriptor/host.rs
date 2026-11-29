@@ -975,22 +975,65 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        static NEWEST_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let newest_bias = *NEWEST_FIRST
+            .get_or_init(|| std::env::var("VICTORY_TEXTURE_NEWEST_FIRST").is_ok_and(|v| v.trim() == "1"));
+        self.due_with(frame, max, newest_bias)
+    }
+
+    fn due_with(&self, frame: u64, max: usize, newest_bias: bool) -> Vec<(u32, u64)> {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
-        // By the number of the write, counted over the run.
-        // Interleave `again` and `fresh` 1:1 (alternating newest/oldest within
-        // each) so newly-written scene textures are never starved behind
-        // unmapped retries and older retries cannot starve for 1000+ frames.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
         let (mut a_new, mut a_old) = (0, again.len());
         let (mut f_new, mut f_old) = (0, fresh.len());
+        if newest_bias {
+            // Prioritize the newest descriptors written for what is on screen NOW
+            // (3 newest fresh : 1 newest again, with 1 oldest tail every 8 items so
+            // nothing starves forever when moving out of a heavy region).
+            let mut step = 0usize;
+            while order.len() < max && (a_new < a_old || f_new < f_old) {
+                for _ in 0..3 {
+                    if order.len() >= max || f_new >= f_old {
+                        break;
+                    }
+                    let take_old = step % 8 == 7;
+                    let item = if take_old {
+                        f_old -= 1;
+                        fresh[f_old]
+                    } else {
+                        let v = fresh[f_new];
+                        f_new += 1;
+                        v
+                    };
+                    step += 1;
+                    order.push((item.1, item.2));
+                }
+                if order.len() < max && a_new < a_old {
+                    let take_old = step % 8 == 7;
+                    let item = if take_old {
+                        a_old -= 1;
+                        again[a_old]
+                    } else {
+                        let v = again[a_new];
+                        a_new += 1;
+                        v
+                    };
+                    step += 1;
+                    order.push((item.1, item.2));
+                }
+            }
+            return order;
+        }
+        // Default legacy ordering: interleave `again` and `fresh` 1:1
+        // (alternating newest/oldest within each).
         let mut a_take_new = true;
         let mut f_take_new = true;
         while order.len() < max && (a_new < a_old || f_new < f_old) {
@@ -5784,6 +5827,9 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
+        // Newest-first bias puts the most recently written scene textures first.
+        let newest_order: Vec<u32> = q.due_with(9, 4, true).into_iter().map(|d| d.0).collect();
+        assert_eq!(newest_order, [5, 17, 16, 15]);
         assert_eq!(q.due(9, 2).len(), 2);
         assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
