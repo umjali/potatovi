@@ -260,6 +260,8 @@ struct Pool<B> {
     block_size: u64,
     /// Atomic cap consulted by [`rested`].
     limit: &'static AtomicUsize,
+    /// Prefer partially occupied blocks over empty ones (upload pool only).
+    pack: bool,
 }
 
 impl<B: Clone> Pool<B> {
@@ -269,7 +271,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_limit(most: usize, block_size: u64, limit: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, limit }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block_size, limit, pack: false }
     }
 
     /// Resolved bytes per block (`0` means lazy `texture_block_bytes()`).
@@ -304,12 +306,21 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
+        for occupied_only in [true, false] {
+            if occupied_only && !self.pack {
+                continue;
+            }
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && (!occupied_only || !block.free.whole(bsize))
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+            if found.is_some() {
                 break;
             }
         }
@@ -480,11 +491,15 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let mut staging = lock(&STAGING);
+    static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    staging.pack = *PACK.get_or_init(|| std::env::var_os("VICTORY_STAGING_PACK").is_some_and(|v| v == "1"));
+    let (piece, memory, again) = staging.take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(STAGING_BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
+    drop(staging);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };

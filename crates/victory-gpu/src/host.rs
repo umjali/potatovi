@@ -472,7 +472,7 @@ fn sweep_async() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
 }
 
-fn low_host_ram() -> bool {
+pub(crate) fn low_host_ram() -> bool {
     available_physical_ram().is_some_and(|b| b < 512 << 20)
 }
 
@@ -549,6 +549,7 @@ fn sweep_now() {
     if incremental {
         std::thread::yield_now();
     }
+    crate::shadow::trim_snapshot_pool();
     crate::shadow::let_go_idle();
     if incremental {
         std::thread::yield_now();
@@ -644,6 +645,37 @@ fn bury_lag() -> u64 {
 fn bury_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
+}
+
+/// Emergency reclaim when a command list prelude hits `E_OUTOFMEMORY`,
+/// throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury_now_force(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    crate::shadow::trim_snapshot_pool();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
+fn bury_now_force(finished: u64) {
+    let done: Vec<(u64, Retired)> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n == 0 {
+            return;
+        }
+        retired.drain(..n).collect()
+    };
+    drop(done);
 }
 
 fn bury_now(finished: u64) {
@@ -2188,6 +2220,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // Freed outside the lock.
+    drop(freed);
+}
+
+/// Drops all idle spare scratch chunks kept in [`SPARE`] immediately.
+fn trim_spare_chunks() {
+    let freed: Vec<(Chunk, u64)> = {
+        let Ok(mut spare) = SPARE.try_lock() else { return };
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
 }
 
@@ -4077,8 +4128,12 @@ fn read_backs(list: &HostList) {
     use crate::land::{count, spent, stat};
     let started = std::time::Instant::now();
     // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
+    // ([`crate::texback`]). The list has run, so each landing is its buffer's last use.
+    let texture_backs = {
+        let mut deferred = list.deferred();
+        std::mem::take(&mut deferred.texture_backs)
+    };
+    for back in texture_backs {
         crate::texback::land(back);
         count(stat::RB_TEXTURE_COUNT, 1);
     }
@@ -6990,7 +7045,7 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let recorded = unsafe {
+        let record_prelude = || unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
@@ -7005,6 +7060,14 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record_prelude();
+        if let Err(ref e) = recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            emergency_reclaim();
+            crate::shadow::let_go_idle();
+            recorded = record_prelude();
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -9791,6 +9854,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -9798,7 +9862,8 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
+                 raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),

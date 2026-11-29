@@ -1329,21 +1329,31 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// [`placed_bytes_from`]'s answers, by description without its filler
+    /// and first level. Never trimmed: bounded by the distinct descriptions
+    /// without filler a thread asks about (a title has a few thousand), times
+    /// the first levels its callers pass (`first_mip`: at most 16).
+    static PLACED_SIZES: std::cell::RefCell<std::collections::HashMap<([u32; 14], u32), Option<u64>>> =
+        std::cell::RefCell::default();
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
-        return placed_bytes(desc);
-    }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
-    thread_local! {
-        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
-    }
-    KNOWN.with(|known| {
+    // The size is a function of the description's fields alone, never of
+    // its filler words, so they are left out of the key.
+    let desc = &without_filler(desc);
+    let first = if held_only() { first } else { 0 };
+    PLACED_SIZES.with(|known| {
         *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
+            if first == 0 {
+                return Some(whole);
+            }
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
@@ -1460,8 +1470,29 @@ pub(crate) fn in_world_boot_grace(frame: u64) -> bool {
 }
 
 #[cfg(windows)]
+thread_local! {
+    /// Set by `draw::State::bake_sources_pass` (`VICTORY_BAKE_SOURCES=full`):
+    /// lets character skin/clothing bake source textures allocate at full
+    /// sharpness even when `ALLOW_NEW_BLOCK=false` so ped composites never bake
+    /// black albedo.
+    pub(crate) static BAKE_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True for auxiliary single/dual-channel material maps (BC4/BC5: normal,
+/// roughness, AO, specular masks) that can safely use a tighter dimension cap
+/// (`VICTORY_POOL_MAX_DIM_AUX`, e.g. 256px) without losing color/albedo sharpness.
+#[cfg(any(windows, test))]
+fn is_aux_format(format: u32) -> bool {
+    // DXGI BC4 (79..=81) and BC5 (82..=84) formats.
+    (79..=84).contains(&format)
+}
+
+#[cfg(windows)]
 pub(crate) fn active_pool_max_dim() -> u32 {
     use std::sync::atomic::Ordering::Relaxed;
+    if BAKE_FORCED.get() {
+        return 0;
+    }
     static CONFIG: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let configured = *CONFIG.get_or_init(|| {
         let raw = std::env::var("VICTORY_POOL_MAX_DIM").ok()?;
@@ -1484,6 +1515,30 @@ pub(crate) fn active_pool_max_dim() -> u32 {
     )
 }
 
+#[cfg(windows)]
+fn active_pool_max_dim_for(desc: &ResourceDesc) -> u32 {
+    if BAKE_FORCED.get() {
+        return 0;
+    }
+    let main_cap = active_pool_max_dim();
+    if !is_aux_format(desc.format) {
+        return main_cap;
+    }
+    static AUX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let aux = *AUX.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MAX_DIM_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| if v == 0 { 0 } else { v.clamp(128, 4096) })
+            .unwrap_or(0)
+    });
+    match (main_cap, aux) {
+        (0, a) => a,
+        (m, 0) => m,
+        (m, a) => m.min(a),
+    }
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1499,7 +1554,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     }
     let aliased = alias_of(this).is_some();
-    let eff_first = if aliased { first } else { capped_first(&r.desc, first, active_pool_max_dim()) };
+    let eff_first = if aliased { first } else { capped_first(&r.desc, first, active_pool_max_dim_for(&r.desc)) };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(eff_first, Relaxed);
@@ -1775,7 +1830,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let first = wanted.min(viewed);
             let requested = if first == u32::MAX { 0 } else { first };
             natural_base = base_level(&r.desc, requested);
-            let eff_first = capped_first(&r.desc, requested, active_pool_max_dim());
+            let eff_first = capped_first(&r.desc, requested, active_pool_max_dim_for(&r.desc));
             base = base_level(&r.desc, eff_first);
         }
         let mut rescued = false;
@@ -3171,7 +3226,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    let allow_new = ALLOW_NEW_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+    let allow_new = ALLOW_NEW_BLOCK.load(std::sync::atomic::Ordering::Relaxed) || BAKE_FORCED.get();
     if !reserved
         && fills(desc)
         && d.sample_count <= 1
@@ -3652,21 +3707,58 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+/// (address and description): for [`PLACED_TWINS`]. At most
+/// [`twin_room`] entries: past that, new twins go uncounted.
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`] (for the memory line of `copystat`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether [`PLACED_RAW`] holding `len` entries takes one more.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn twin_room(len: usize) -> bool {
+    len < 65_536
+}
+
+/// Counts in [`PLACED_TWINS`] a placed texture at `address` asked for with
+/// the filler words `raw` when another set of them was seen for `key`.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn count_twin(address: u64, raw: &[u32; 14], key: &[u32; 14]) {
+    if raw == key {
+        return;
+    }
+    let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+    if !twin_room(seen.len()) || !seen.insert((address, *raw)) {
+        return;
+    }
+    let others = seen
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|(_, r)| without_filler(r) == *key);
+    if others.count() > 1 {
+        PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `desc` with words 1 and 13, the filler of its layout, zeroed: what the
+/// title leaves there is not part of what a texture is ([`texture_at`]).
+/// The padding of [`ResourceDesc`] after `dimension` and after `flags`.
+#[cfg(windows)]
+pub(crate) fn without_filler(desc: &[u32; 14]) -> [u32; 14] {
+    let mut d = *desc;
+    d[1] = 0;
+    d[13] = 0;
+    d
 }
 
 /// Width, height and format of texture `this` (`None` for a buffer), for
@@ -3745,30 +3837,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
         key[13] = 0;
     }
-    let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
+    #[cfg(feature = "diagnostics")]
+    count_twin(address, desc, &key);
+    let desc = &key;
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -5424,5 +5503,34 @@ float4 lit() : SV_Target { return 1.0; }
         // Texture2DArray / Cubemap: never capped
         let arr_tex = ResourceDesc { depth_or_array_size: 6, ..tex_4k };
         assert_eq!(capped_first(&arr_tex, 0, 256), 0);
+    }
+
+    /// The filler words of a placed texture's description change neither
+    /// its size nor what is remembered of it.
+    #[cfg(windows)]
+    #[test]
+    fn placed_sizes_leave_out_the_filler() {
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let mut junk = desc;
+        junk[1] = 0xdead_beef;
+        junk[13] = 0x1234_5678;
+        assert_eq!(without_filler(&junk), desc);
+        assert_eq!(placed_bytes_from(&desc, 0), placed_bytes(&desc));
+        for first in [0, 2] {
+            assert_eq!(placed_bytes_from(&junk, first), placed_bytes_from(&desc, first));
+        }
+        let known = PLACED_SIZES.with(|k| k.borrow().len());
+        for first in [0, 2] {
+            assert!(placed_bytes_from(&junk, first).is_some());
+        }
+        assert_eq!(PLACED_SIZES.with(|k| k.borrow().len()), known);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn placed_twins_stop_at_the_cap() {
+        assert!(twin_room(0));
+        assert!(twin_room(65_535));
+        assert!(!twin_room(65_536));
     }
 }
