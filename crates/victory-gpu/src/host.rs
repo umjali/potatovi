@@ -9696,6 +9696,13 @@ impl Meter {
                 tracing::info!(
                     "scene map (visibility tiers): on-screen(T0) {t0} slots, near(T1) {t1}, off-screen(T2) {t2} | promoted {promoted}, eviction-shielded {shielded}"
                 );
+                let [capped_n, saved_b, guarded_n, rescued_n] =
+                    [0, 1, 2, 3].map(|i| crate::resource::POOL_CAP_STATS[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "pool mip-cap (VICTORY_POOL_MAX_DIM): active {}px | capped {capped_n} textures (~{} MB saved), want-level guarded {guarded_n}, NoBudget rescued {rescued_n}",
+                    crate::resource::active_pool_max_dim(),
+                    mb(saved_b),
+                );
             }
             {
                 let [queued, due, away, partly, oldest] =

@@ -1367,6 +1367,105 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Hardware-level placed-texture dimension ceiling (`VICTORY_POOL_MAX_DIM`):
+/// shrinks the actual D3D12 texture allocation via `host.base` + `from_level`
+/// (unlike `VICTORY_MAX_TEX_DIM` which only skipped upload bytes while keeping
+/// full 2K/4K allocations in VRAM).
+///
+/// Defaults to `1024` on <= 6 GiB GPUs (0 = disabled on > 6 GiB GPUs or when
+/// set to `0`), and progressively steps down under busy-area VRAM pressure
+/// (`1024 -> 512 -> 256`) so high-workload city zones stay well under the VRAM
+/// ceiling without starving new textures or turning character skin black.
+#[cfg(any(windows, test))]
+fn pool_max_dim_for_pressure(
+    base_cap: u32,
+    vram_pct: u32,
+    room_pct: u32,
+    allow_new: bool,
+    pool_free: u64,
+) -> u32 {
+    if base_cap == 0 {
+        return 0;
+    }
+    if !allow_new || vram_pct >= room_pct {
+        (base_cap / 4).max(256).min(base_cap)
+    } else if vram_pct >= 68 || (vram_pct >= 55 && pool_free < (64 << 20)) {
+        (base_cap / 2).max(256).min(base_cap)
+    } else {
+        base_cap
+    }
+}
+
+/// First mip level of `desc` that satisfies both the title's requested `first`
+/// level and an optional maximum dimension `max_dim` (for 2D single-slice
+/// mipmapped title-filled textures only; never touches UI/HUD 1-mip textures,
+/// LUTs, arrays, cubemaps, or render targets).
+#[cfg(any(windows, test))]
+fn capped_first(desc: &ResourceDesc, first: u32, max_dim: u32) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    if max_dim == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels <= 1
+        || desc.sample_count > 1
+    {
+        return first;
+    }
+    let max_skip = u32::from(desc.mip_levels).saturating_sub(1);
+    let mut skip = 0u32;
+    let limit = u64::from(max_dim);
+    while skip < max_skip && (desc.width >> skip).max(u64::from(desc.height) >> skip) > limit {
+        skip += 1;
+    }
+    first.max(skip)
+}
+
+#[cfg(windows)]
+static LAST_VRAM_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_VRAM_PCT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// `[capped_count, saved_bytes, want_level_guarded, nobudget_rescued]`.
+#[cfg(windows)]
+pub(crate) static POOL_CAP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+fn note_vram_sample(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some([budget, used, ..]) = memory
+        && budget > 0
+    {
+        LAST_VRAM_BUDGET.store(budget, Relaxed);
+        let pct = ((u128::from(used) * 100) / u128::from(budget)).min(200) as u32;
+        LAST_VRAM_PCT.store(pct, Relaxed);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn active_pool_max_dim() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static CONFIG: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let configured = *CONFIG.get_or_init(|| {
+        let raw = std::env::var("VICTORY_POOL_MAX_DIM").ok()?;
+        let v = raw.trim().parse::<u32>().ok()?;
+        Some(if v == 0 { 0 } else { v.clamp(128, 4096) })
+    });
+    let base_cap = match configured {
+        Some(v) => v,
+        None => {
+            let budget = LAST_VRAM_BUDGET.load(Relaxed);
+            if budget > 0 && budget <= (6 << 30) { 1024 } else { 0 }
+        }
+    };
+    pool_max_dim_for_pressure(
+        base_cap,
+        LAST_VRAM_PCT.load(Relaxed),
+        room_percent() as u32,
+        ALLOW_NEW_BLOCK.load(Relaxed),
+        crate::pool::texture_room(),
+    )
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1381,15 +1480,29 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let aliased = alias_of(this).is_some();
+    let eff_first = if aliased { first } else { capped_first(&r.desc, first, active_pool_max_dim()) };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
-        r.host.wanted.fetch_min(first, Relaxed);
+        r.host.wanted.fetch_min(eff_first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, eff_first) {
         return;
     }
-    r.host.wanted.store(first, Relaxed);
+    // Never tear down an already-working lower-mip texture under tight VRAM
+    // pressure: doing so when the pool cannot allocate the larger mip turns
+    // live character skin / scene materials permanently black.
+    let vram_pct = LAST_VRAM_PCT.load(Relaxed);
+    if !aliased
+        && (!ALLOW_NEW_BLOCK.load(Relaxed)
+            || vram_pct >= 78
+            || (vram_pct >= 65 && crate::pool::texture_room() < (32 << 20)))
+    {
+        POOL_CAP_STATS[2].fetch_add(1, Relaxed);
+        return;
+    }
+    r.host.wanted.store(eff_first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
@@ -1616,27 +1729,63 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them, further bounded by `VICTORY_POOL_MAX_DIM`
+        // (and its busy-area pressure step-down) so 2K/4K textures never choke
+        // <= 6 GiB GPUs.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        let can_trim = shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none();
+        let mut natural_base = 0;
+        if can_trim {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            let requested = if first == u32::MAX { 0 } else { first };
+            natural_base = base_level(&r.desc, requested);
+            let eff_first = capped_first(&r.desc, requested, active_pool_max_dim());
+            base = base_level(&r.desc, eff_first);
         }
+        let mut rescued = false;
         let texture = match texture {
             Some(texture) => texture,
-            None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
-                HostTex::Made(t) => t,
-                HostTex::Deferred => return None,
-                HostTex::Refused => {
-                    r.host.refused.store(true, Relaxed);
-                    return None;
+            None => loop {
+                match host_texture(&r.desc.from_level(base), r.host.state, clear) {
+                    HostTex::Made(t) => break t,
+                    HostTex::Deferred => {
+                        // Zero-black rescue: under busy-area VRAM crunch when
+                        // `ALLOW_NEW_BLOCK=false`, step down one mip level at
+                        // a time (down to 128px, <= 21 KiB) so the texture fits
+                        // into free 4 MiB pool holes instead of returning None
+                        // (which leaves faces/surfaces pitch black).
+                        if can_trim && !crate::texture::host_wrote(this as usize) {
+                            let next = base_level(&r.desc, base.saturating_add(1));
+                            let next_dim = (r.desc.width >> next).max(u64::from(r.desc.height) >> next);
+                            if next > base && next_dim >= 128 {
+                                base = next;
+                                rescued = true;
+                                continue;
+                            }
+                        }
+                        return None;
+                    }
+                    HostTex::Refused => {
+                        r.host.refused.store(true, Relaxed);
+                        return None;
+                    }
                 }
             },
         };
+        if rescued {
+            POOL_CAP_STATS[3].fetch_add(1, Relaxed);
+        }
+        if base > natural_base {
+            POOL_CAP_STATS[0].fetch_add(1, Relaxed);
+            if let (Some(full_fp), Some(cap_fp)) = (
+                footprint(&r.desc.from_level(natural_base)),
+                footprint(&r.desc.from_level(base)),
+            ) {
+                POOL_CAP_STATS[1].fetch_add(full_fp.size.saturating_sub(cap_fp.size), Relaxed);
+            }
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1728,6 +1877,7 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    note_vram_sample(memory);
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1774,7 +1924,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             if allow_new {
                 return true;
             }
-            pool_free >= 8 << 20
+            // With zero-black mip rescue (256px <= 85 KiB, 128px <= 21 KiB),
+            // even 2 MiB of free pool holes can seamlessly host new busy-area
+            // textures at 0 MB net new VRAM cost.
+            pool_free >= 2 << 20
         }
         None => {
             ALLOW_NEW_BLOCK.store(filled < WITHOUT_BUDGET, Relaxed);
@@ -2130,6 +2283,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    note_vram_sample(memory);
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -5183,5 +5337,50 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn adaptive_pool_mip_cap_steps_down_under_pressure() {
+        // Light VRAM: stays at configured cap (1024px)
+        assert_eq!(pool_max_dim_for_pressure(1024, 50, 84, true, 128 << 20), 1024);
+        // Busy area (>=68% VRAM): halves to 512px
+        assert_eq!(pool_max_dim_for_pressure(1024, 70, 84, true, 128 << 20), 512);
+        // Tight free holes at >=55% VRAM: halves to 512px
+        assert_eq!(pool_max_dim_for_pressure(1024, 60, 84, true, 32 << 20), 512);
+        // Over ceiling or ALLOW_NEW_BLOCK=false: quarters to 256px (fits in 4 MiB small pool)
+        assert_eq!(pool_max_dim_for_pressure(1024, 86, 84, true, 32 << 20), 256);
+        assert_eq!(pool_max_dim_for_pressure(1024, 75, 84, false, 32 << 20), 256);
+        // Disabled (0): stays 0
+        assert_eq!(pool_max_dim_for_pressure(0, 95, 84, false, 0), 0);
+    }
+
+    #[test]
+    fn capped_first_trims_only_mipmapped_2d_title_textures() {
+        let tex_4k = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 4096,
+            height: 4096,
+            depth_or_array_size: 1,
+            mip_levels: 13,
+            format: 98, // BC7
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(capped_first(&tex_4k, 0, 1024), 2); // 4096 -> 1024 (-93.75% VRAM)
+        assert_eq!(capped_first(&tex_4k, 0, 512), 3);  // 4096 -> 512 (-98.4% VRAM)
+        assert_eq!(capped_first(&tex_4k, 0, 256), 4);  // 4096 -> 256
+        assert_eq!(capped_first(&tex_4k, 5, 1024), 5); // respects title's larger first mip
+        // Single-mip UI/HUD texture: never capped
+        let ui_tex = ResourceDesc { mip_levels: 1, ..tex_4k };
+        assert_eq!(capped_first(&ui_tex, 0, 256), 0);
+        // Render target (flags & 1 != 0): never capped
+        let rt_tex = ResourceDesc { flags: 1, ..tex_4k };
+        assert_eq!(capped_first(&rt_tex, 0, 256), 0);
+        // Texture2DArray / Cubemap: never capped
+        let arr_tex = ResourceDesc { depth_or_array_size: 6, ..tex_4k };
+        assert_eq!(capped_first(&arr_tex, 0, 256), 0);
     }
 }

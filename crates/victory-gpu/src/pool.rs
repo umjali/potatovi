@@ -59,18 +59,18 @@ fn texture_split() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SPLIT").is_none_or(|v| v != "0"))
 }
 
-/// Blocks with nothing in them that are kept under memory pressure.
-const SPARE: usize = 2;
+/// Blocks with nothing in them that are kept under memory pressure (1 = 16 MiB).
+const SPARE: usize = 1;
 /// Empty small-texture blocks kept under memory pressure (1 = 4 MiB).
 const SMALL_SPARE: usize = 1;
 /// Empty small-texture blocks kept with headroom (2 = 8 MiB).
 const SMALL_SPARE_KEPT: usize = 2;
-/// Empty staging blocks kept under memory pressure (1 = 64 MiB of Shared GPU Memory).
+/// Empty staging blocks kept under memory pressure (1 = 16 MiB of Shared GPU Memory).
 const STAGING_SPARE: usize = 1;
 /// The same while the card has room ([`room`]): 4 GiB of them on >6 GiB cards.
 const SPARE_KEPT: usize = 64;
-/// Empty texture blocks kept on <=6 GiB VRAM cards (2 = 128 MiB).
-const SPARE_KEPT_SMALL_VRAM: usize = 2;
+/// Empty texture blocks kept on <=6 GiB VRAM cards (1 = 16 MiB).
+const SPARE_KEPT_SMALL_VRAM: usize = 1;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;

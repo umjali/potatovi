@@ -2490,6 +2490,14 @@ impl HostHeap {
         evicted
     }
 
+    /// O(1) lock-free check whether title slot `index` currently holds a
+    /// mirrored texture resource (`kept_raw[i] != 0`), so `SceneMap` filters
+    /// out CBV/buffer descriptor noise when tracking on-screen textures.
+    pub(crate) fn is_texture_slot(&self, index: u32) -> bool {
+        let i = index as usize;
+        i < self.kept_raw.len() && self.kept_raw[i].load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     /// Under VRAM pressure, detaches the oldest non-tabled bindless placed
     /// texture slots whose kept `ID3D12Resource` raw pointer is in `targets`.
     /// Uses `unmake` (`retire(old)`) so in-flight GPU work stays 100% valid
@@ -4622,17 +4630,25 @@ fn make_twinned(
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
 fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+    if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2D };
+        let lost = base.saturating_sub(t.MostDetailedMip);
+        t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
+        if t.MipLevels != u32::MAX {
+            t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
+        }
+        t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+    } else if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+        let lost = base.saturating_sub(t.MostDetailedMip);
+        t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
+        if t.MipLevels != u32::MAX {
+            t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
+        }
+        t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,

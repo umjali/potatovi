@@ -3680,10 +3680,14 @@ impl State {
                 let frame = crate::frame::current();
                 for k in (0..n).filter(|&k| n <= 64 || entry_kind(k).is_some()) {
                     host.slot_tabled(title + k);
-                    crate::scene_map::touch_slot(title + k, frame);
+                    if host.is_texture_slot(title + k) {
+                        crate::scene_map::touch_slot(title + k, frame);
+                    }
                 }
                 for &k in selected.iter() {
-                    crate::scene_map::touch_slot(title + k, frame);
+                    if host.is_texture_slot(title + k) {
+                        crate::scene_map::touch_slot(title + k, frame);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
