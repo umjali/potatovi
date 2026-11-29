@@ -908,6 +908,17 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        // A scalar pair can be parked in two VGPR lanes and restored one
+        // dword at a time. The spill pass turns these into scalar moves.
+        // Recover the original lane predicate only when the two words
+        // still come from the same known mask, in their original order.
+        if self.p.wave64 {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k && let Some(&m) = self.masks.get(&source) {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
+        }
         let p = self.p;
         let (m, derived) = match self.join(k) {
             Some(join) => join,
@@ -950,6 +961,20 @@ impl<'a> Lanes<'a> {
         (m, derived)
     }
 
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
+    }
+
     /// A mask joined by phis at a block entry, and whether a mask coming in
     /// on a forward edge derives from EXEC or a VALU result. Where every
     /// lane arriving so far has the incoming mask set (or clear), the join
@@ -962,6 +987,18 @@ impl<'a> Lanes<'a> {
             (Some((b, _)), _) | (_, Some((b, _))) => b,
             _ => return None,
         };
+        // A half that is no phi here comes in unchanged on every edge, so it
+        // must be defined above the join: one written in the block itself
+        // (after its phis) or below it does not exist on those edges, and
+        // its mask would be read before it is made (a compare into s[0:1]
+        // beside an `s_lshr_b32 s8` in a loop header, #111).
+        let above = |v: Value| {
+            let at = self.defs.get(&v).or(self.phis.get(&v)).map(|&(b, _)| b);
+            at.is_none_or(|b| b != block && self.index[b] < self.index[block])
+        };
+        if (lo.is_none() && !above(k.0)) || (hi.is_none() && !above(k.1)) {
+            return None;
+        }
         let target = &p.blocks[block];
         let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
             phi.map_or(own, |(_, i)| target.phis[i].args[n])
@@ -1652,6 +1689,49 @@ mod tests {
         ));
     }
 
+    /// A pair read in a loop whose high dword is carried around it (a phi in
+    /// the header) and whose low dword the header itself writes: the low
+    /// dword does not exist on the edges into the header, so no join of the
+    /// pair may name it there (#111: lowering read it before it was made,
+    /// "forward reference outside a phi").
+    #[test]
+    fn a_pair_half_written_in_a_loop_header_is_no_join_there() {
+        let p = build(
+            &[
+                0xBE82_0480, // s_mov_b64 s[2:3], 0
+                0xBE88_0480, // s_mov_b64 s[8:9], 0
+                0x9008_8202, // 8: s_lshr_b32 s8, s2, 2
+                0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0x8882_086A, // s_or_b64 s[2:3], vcc, s[8:9]
+                0xBE89_0303, // s_mov_b32 s9, s3
+                0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+                0xBF89_FFF9, // s_cbranch_execnz -> 8
+                0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let header = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.first().is_some_and(|i| i.name() == "s_lshr_b32"))
+            .expect("the loop header");
+        let s8 = Reg::S(8);
+        let written_here = p.blocks[header].insts[0].write(s8).expect("s8");
+        let s = structure(&p).unwrap();
+        for (id, edges) in &s.phi_masks {
+            for &m in edges {
+                for atom in s.bools.support(m) {
+                    if let Atom::Opaque(v) | Atom::Lane(v) | Atom::Uniform(v) = atom {
+                        assert_ne!(v, written_here, "join {id:?} reads the header's s8 on an edge into it");
+                    }
+                }
+            }
+        }
+    }
+
     /// `s_cselect` on the SCC a lane loop ended with (the blend-shape skinning
     /// programs): the loop is left when no lane remains, so the select takes
     /// its second operand; it was a uniform atom whose value no lane has.
@@ -1702,6 +1782,32 @@ mod tests {
         };
         assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]));
         assert_eq!(guarded(&s), 0);
+    }
+
+    #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                    0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                    0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                    0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                    high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                    0xBE84_0302, // s_mov_b32 s4, s2
+                    0xBE85_0303, // s_mov_b32 s5, s3
+                    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            assert_eq!(s.masks[&restored] == s.masks[&compare], intact);
+        }
     }
 
     #[test]

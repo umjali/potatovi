@@ -200,6 +200,18 @@ impl Shader {
     }
 }
 
+/// [`translate`]'s outcome alone (nothing kept).
+#[cfg(windows)]
+pub(crate) fn translate_check(container: &[u8]) -> Result<(), String> {
+    translate(container).map(|_| ())
+}
+
+/// [`translate`]'s outcome, for tests that look at real programs.
+#[cfg(all(windows, test))]
+pub(crate) fn translate_for_test(container: &[u8]) -> Result<(), String> {
+    translate(container).map(|_| ())
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
@@ -872,6 +884,25 @@ pub(crate) extern "system" fn create_compute(
         iid,
         out,
     )
+}
+
+/// A compute pipeline from a whole shader container the layer made itself
+/// (`device::fspx_compute`), shared like a title's container; `None` (and
+/// nothing handed out) when its shader does not translate. Such a pipeline
+/// made anyway had every dispatch dropped, and the title, told it was
+/// there, took no other way: the world drew grey (2026-11-28, RTX 5070 Ti,
+/// 332 of these). Without it the title goes without, as before.
+pub(crate) fn create_compute_container(bytes: &[u8], iid: *const Iid, out: *mut This) -> Option<HRESULT> {
+    let s = shader("compute", bytes);
+    #[cfg(windows)]
+    s.translated()?;
+    Some(hand_out(
+        vec![s],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    ))
 }
 
 /// Device method 0x1f0: the plain compute description plus console

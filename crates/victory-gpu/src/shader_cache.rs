@@ -77,6 +77,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
+            "VICTORY_WATER_TILE_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
