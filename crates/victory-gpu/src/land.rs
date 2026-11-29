@@ -282,8 +282,8 @@ impl Pool {
     }
 
     fn help(&self) {
-        // (The thread that calls `each` waits for this one's share.)
-        let mut priority = crate::cores::Priority::new();
+        // Multi-thread pool: stays NORMAL unless VICTORY_HELPER_PRIORITY=all.
+        let mut priority = crate::cores::Priority::pool();
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {

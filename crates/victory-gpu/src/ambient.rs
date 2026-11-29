@@ -190,7 +190,10 @@ fn parse_settle(set: &str) -> Option<[f32; 2]> {
 }
 
 fn follow(ms: f32) -> f32 {
-    settle().map_or(0.04, |[constant, _]| 1.0 - (-ms / constant).exp())
+    // Cap per-frame EMA gain at 0.12 so low-FPS / congested frame times
+    // (150-350 ms) never push `VICTORY_AMBIENT_ONCE=1` + auto-exposure into
+    // dark<->bright strobing oscillation.
+    settle().map_or(0.04, |[constant, _]| (1.0 - (-ms / constant).exp()).min(0.12))
 }
 
 fn frame_ms() -> f32 {
@@ -680,7 +683,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = if role == Role::Radiance { settle().map_or(0.0, |[_, jump]| jump) } else { 0.0 }.to_bits();
+    // Suppress hard 100% scene-jump snaps when `VICTORY_AMBIENT_ONCE=1` is active
+    // so night streetlamp auto-exposure transitions cannot trigger strobing.
+    words[12] = if role == Role::Radiance && !once() { settle().map_or(0.0, |[_, jump]| jump) } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; depth SRV is only bound when present.
     unsafe {
@@ -738,6 +743,7 @@ mod tests {
         assert_eq!(parse_settle("0"), None);
         assert_eq!(parse_settle("250"), Some([250.0, 3.0]));
         assert_eq!(parse_settle("250, 0"), Some([250.0, 0.0]));
+        assert!(follow(335.0) <= 0.12, "low-FPS frame times must never destabilize EMA gain");
     }
 
     #[test]

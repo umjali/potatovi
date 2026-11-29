@@ -617,6 +617,9 @@ struct Pipeline {
     /// ([`for_rays`]).
     #[cfg(windows)]
     rt_only: RayOnly,
+    /// Cached `VICTORY_SKIP_PIPELINES` membership for O(1) draw/dispatch skip.
+    #[cfg(windows)]
+    skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -670,9 +673,9 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+/// Shader hashes as printed in the pipeline diagnostics (`VICTORY_SKIP_PIPELINES`).
+#[cfg(windows)]
+fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
     value
         .split(',')
         .map(str::trim)
@@ -697,24 +700,30 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 }
 
 /// Whether one of `shaders` is in `VICTORY_SKIP_PIPELINES`: its pipelines are not made at
-/// all (a few hang the driver's compiler and would hold the make queue).
-/// The list is a diagnostics switch, as the dropping of their draws is: a plain build makes them.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// all and its draws/dispatches are skipped in O(1) across all Windows builds.
+#[cfg(windows)]
 pub(crate) fn creates_skipped(shaders: &[Arc<Shader>]) -> bool {
     skipped_in(shaders).is_some()
 }
 
-#[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(not(windows))]
 pub(crate) fn creates_skipped(_: &[Arc<Shader>]) -> bool {
     false
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn skipped_in(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let parsed = parse_skip_hashes(&value);
+        if !parsed.is_empty() {
+            tracing::info!(
+                count = parsed.len(),
+                "VICTORY_SKIP_PIPELINES active (skipping matched shaders across all builds)"
+            );
+        }
+        parsed
     });
     if hashes.is_empty() {
         return None;
@@ -725,9 +734,9 @@ fn skipped_in(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -816,7 +825,9 @@ fn hand_out(
     // compiling ~1,000 unused CS_RaytracingResolve shaders on NVIDIA causes
     // 0x887A0007 device resets and starves real cutscene/lighting pipelines!
     #[cfg(windows)]
-    let skip_early = is_rt_only_skipped(rt_only) || (builder && !builder_runs());
+    let skipped = creates_skipped(&shaders);
+    #[cfg(windows)]
+    let skip_early = skipped || is_rt_only_skipped(rt_only) || (builder && !builder_runs());
     #[cfg(windows)]
     if !skip_early {
         known::note(host.key(), &shaders, host.graphics.as_deref());
@@ -838,6 +849,8 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         rt_only,
+        #[cfg(windows)]
+        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

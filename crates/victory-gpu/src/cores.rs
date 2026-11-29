@@ -92,25 +92,45 @@ fn ask(what: &str, from: u32) {
     }
 }
 
-/// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
-/// the title runs): above normal, ahead of the title's threads and of the
-/// threads that translate lists. They are the threads that spread its work
-/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
-/// records and the one that passes over the heap's views beside the lists.
-fn helpers_raised() -> bool {
-    crate::toggled!("VICTORY_HELPER_PRIORITY")
+/// Whether the latency-critical single helper threads (`victory-heap-sync`,
+/// `victory-aside`) run at `ABOVE_NORMAL` priority (`VICTORY_HELPER_PRIORITY`:
+/// `1` / unset = singletons only, `all` = also multi-thread worker pools
+/// `victory-land` & `victory-wide`, `0` = all `NORMAL`).
+///
+/// Keeping multi-thread worker pools at `NORMAL` by default prevents 12+
+/// `ABOVE_NORMAL` helpers from preempting the title's own render threads on
+/// 4-P-core hybrid laptops (e.g. i5-13420H, 8 fast HT threads).
+fn helpers_raised(pool: bool) -> bool {
+    if pool {
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALL.get_or_init(|| {
+            std::env::var("VICTORY_HELPER_PRIORITY")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+        })
+    } else {
+        crate::toggled!("VICTORY_HELPER_PRIORITY")
+    }
 }
 
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
 /// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
+    pool: bool,
     applied: Option<bool>,
 }
 
 impl Priority {
+    /// Priority tracker for a single latency-critical helper thread.
     pub(crate) fn new() -> Self {
-        let mut priority = Self { applied: None };
+        let mut priority = Self { pool: false, applied: None };
+        priority.keep();
+        priority
+    }
+
+    /// Priority tracker for a multi-threaded worker pool (`victory-land`,
+    /// `victory-wide`): stays `NORMAL` unless `VICTORY_HELPER_PRIORITY=all`.
+    pub(crate) fn pool() -> Self {
+        let mut priority = Self { pool: true, applied: None };
         priority.keep();
         priority
     }
@@ -119,7 +139,7 @@ impl Priority {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
+        let on = helpers_raised(self.pool);
         if self.applied == Some(on) {
             return;
         }
