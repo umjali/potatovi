@@ -3506,6 +3506,22 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    let full_len = if len != 0 {
+        len
+    } else {
+        allocation_end(at, at).saturating_sub(at)
+    };
+    if full_len != 0 {
+        let (must_flush, dropped_ptrs) = crate::inplace::title_memory_freeing_private(at, full_len);
+        if !dropped_ptrs.is_empty() {
+            let targets: std::collections::HashSet<usize> = dropped_ptrs.into_iter().collect();
+            let _ = crate::draw::evict_heap_ranges(&targets);
+            let _ = crate::descriptor::evict_window_slots(&targets);
+        }
+        if must_flush {
+            crate::host::flush_for_memory_free();
+        }
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

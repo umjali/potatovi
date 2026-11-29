@@ -678,6 +678,21 @@ fn bury_now_force(finished: u64) {
     drop(done);
 }
 
+/// Flushes in-flight submissions, resets landed command lists, and force-drops all
+/// retired D3D12 objects before Windows `VirtualFree` executes on private memory
+/// that held open `OpenExistingHeapFromAddress1` heaps (prevents error 87).
+pub(crate) fn flush_for_memory_free() {
+    if late() && relay() {
+        relay_wait(WHY_SYNC, |line| line.line.is_empty() && !line.settling);
+        let landed: Vec<_> = std::mem::take(&mut line().landed);
+        for (lists, order) in landed {
+            crate::list::recycle(lists, &order);
+        }
+    }
+    flush_retired_tls();
+    bury_now_force(u64::MAX);
+}
+
 fn bury_now(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
@@ -2535,6 +2550,14 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// In-place shadows (`crate::inplace`) kept alive for the list's lifetime
+    /// without queuing no-op `Step::Refresh` steps.
+    held_in_place: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    held_in_place_set: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Title-memory ranges written by shaders into 64-bit in-place buffers
+    /// (for `VICTORY_RELAY=2` hazard tracking without snapshots or copy-back).
+    in_place_writes: Vec<(usize, usize)>,
+    in_place_written: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -2904,6 +2927,8 @@ struct Sent {
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Title-memory ranges written directly by shaders into 64-bit in-place buffers.
+    in_place_writes: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -2922,6 +2947,7 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    in_place_writes: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -5295,6 +5321,7 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    ranges.extend(flight.in_place_writes.iter().copied());
                 }
             }
             join_ranges(written, ranges);
@@ -5512,7 +5539,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.in_place_writes.iter().copied()),
             );
             *flying += order.len();
             *target = *submitted;
@@ -5525,6 +5553,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                in_place_writes: sent.in_place_writes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5567,7 +5596,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.in_place_writes.iter().copied()),
             );
             *flying += 1;
             *target = *submitted;
@@ -5580,6 +5610,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                in_place_writes: sent.in_place_writes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6074,8 +6105,11 @@ impl Host {
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
+            let mut in_place_writes = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let deferred = list.deferred();
+                texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                in_place_writes.extend(deferred.in_place_writes.iter().copied());
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -6088,6 +6122,7 @@ impl Host {
                 back,
                 own,
                 texture_back_ranges,
+                in_place_writes,
                 writes,
             };
             working(was_working);
@@ -7271,6 +7306,27 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Keeps an in-place shadow (`crate::inplace`) alive until the list resets,
+    /// deduplicated in O(1) by pointer without queueing no-op `Step::Refresh` steps.
+    pub(crate) fn hold_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let mut deferred = self.deferred();
+        if deferred.held_in_place_set.insert(key) {
+            deferred.held_in_place.push(shadow.clone());
+        }
+    }
+
+    /// Records a range written by a shader directly into a 64-bit in-place buffer
+    /// so `VICTORY_RELAY=2` settles the flight's GPU fence before any later CPU step
+    /// reads that range — with zero snapshot, zero byte-diff, and zero copy-back.
+    pub(crate) fn defer_in_place_write(&self, address: usize, len: usize) {
+        let end = address.saturating_add(len);
+        let mut deferred = self.deferred();
+        if deferred.in_place_written.insert((address, end)) {
+            deferred.in_place_writes.push((address, end));
         }
     }
 

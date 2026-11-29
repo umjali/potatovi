@@ -101,10 +101,11 @@ pub(crate) struct Shadow {
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
-    /// the title's own bytes and nothing is copied either way. The heap,
-    /// and the bytes from the buffer's first byte to `start` (the heap
-    /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// the title's own bytes and nothing is copied either way. The backing
+    /// heap (and optional section view/lease), and the bytes from the buffer's
+    /// first byte to `start` (the heap begins on a 64 KiB line; a title buffer
+    /// need not).
+    place: Option<(crate::inplace::Backing, u64)>,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM:
@@ -3157,13 +3158,19 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((placed.backing, placed.bias));
         shadow
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() {
+            // In-place: keep the shadow/heap alive for the list's lifetime in O(1)
+            // without queueing thousands of no-op refresh steps.
+            list.hold_in_place(self);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3235,6 +3242,19 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            list.hold_in_place(self);
+            // Port 1's 32-bit constant ring (below 4 GiB) relies on non-blocking
+            // CPU fills while shaders write other parts of the same 174 MB heap.
+            // For 64-bit in-place buffers (except write-combined memory the title's
+            // CPU never reads), record the written range so `VICTORY_RELAY=2`
+            // waits for the flight's GPU fence if a later CPU step reads it — with
+            // zero snapshot, zero byte-diff, and zero copy-back.
+            if self.start >= (1u64 << 32) && !(wc_no_back() && self.write_combined()) {
+                let len = len.min(self.left(address));
+                if len > 0 {
+                    list.defer_in_place_write(address as usize, len as usize);
+                }
+            }
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -5098,11 +5118,23 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Whether `[start, start + len)` overlaps any live VRAM `Card` buffer copy:
+/// prevents placing a nested/aliasing small buffer or window in-place while an
+/// enclosing buffer lives in dedicated GDDR6 (GPU DMA writes bypass write-watch).
+fn overlaps_card(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.iter().any(|w| {
+        w.upgrade().is_some_and(|s| s.start < end && start < s.start.saturating_add(s.len))
+    })
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
-/// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+/// goes when no list and no slot holds it any more. Returns the raw D3D12
+/// resource pointers of the dropped shadows (for slot detachment on `VirtualFree`).
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> Vec<usize> {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
@@ -5123,11 +5155,11 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             }
         }
     }
-    let n = gone.len() as u64;
+    let ptrs: Vec<usize> = gone.iter().map(|s| windows::core::Interface::as_raw(&s.buffer) as usize).collect();
     for shadow in gone {
         crate::host::retire(shadow);
     }
-    n
+    ptrs
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
@@ -5230,7 +5262,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !big && !overlaps_card(key.0, len) && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5578,7 +5610,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| (!overlaps_card(start, len)).then(|| crate::inplace::place_for(start, len, true)).flatten())
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

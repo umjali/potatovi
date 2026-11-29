@@ -54,6 +54,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(test)]
 use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, stretch};
@@ -82,7 +83,9 @@ pub(crate) fn on() -> bool {
 struct Region {
     start: u64,
     end: u64,
+    // Drop order: heap MUST drop BEFORE view!
     heap: ID3D12Heap,
+    view: std::sync::Arc<crate::inplace::OwnedView>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -164,7 +167,12 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed {
+        buffer,
+        backing: crate::inplace::Backing::from_view(region.heap.clone(), region.view.clone()),
+        gpu,
+        bias: start - at,
+    })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -190,54 +198,26 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
-    // SAFETY: the section of a view the title has; the runtime keeps its
-    // handle open while a view of it is there, and the range is inside it.
-    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
-    if view == 0 {
+    let Some(view) = crate::inplace::OwnedView::map(section, offset, bytes as usize) else {
         return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
-    }
-    let unmap = || {
-        // SAFETY: our own view, nothing opened on it.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     };
-    if !committed(view, bytes as usize) {
-        unmap();
+    if !crate::inplace::committed_pages(view.base, view.bytes) {
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
-    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
+    match crate::inplace::open(device, crate::inplace::From::Part(view.base, view.bytes)) {
         Ok(heap) => {
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
                 section = format_args!("{section:#x}"),
                 offset = format_args!("{offset:#x}"),
-                view = format_args!("{view:#x}"),
+                view = format_args!("{:#x}", view.base),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, view })
         }
-        Err(e) => {
-            unmap();
-            Err((5, format!("refused by the host: {e}")))
-        }
+        Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
-}
-
-/// Whether every page of `[at, at + len)` is committed.
-fn committed(at: usize, len: usize) -> bool {
-    let mut here = at;
-    while here < at + len {
-        // SAFETY: plain data filled in by the query.
-        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
-            return false;
-        }
-        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-    }
-    true
 }
 
 fn bounds(regions: &[Region]) {

@@ -129,7 +129,9 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub use host::set_title_dir;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    title_memory_freeing, title_memory_no_inplace, title_memory_section, title_memory_section_gone, title_memory_view,
+};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]

@@ -246,6 +246,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // Sparse / tiled virtual address spaces (`PAGE_GRAPHICS_NOACCESS` or >=8 GiB
+    // placeholders) must never be opened as in-place D3D12 heaps.
+    if !at.is_null() && (asked & PAGE_GRAPHICS_NOACCESS_BIT != 0 || size >= (8usize << 30)) {
+        victory_gpu::title_memory_no_inplace(at as usize, size);
+    }
     if port_on() && size >= 64 << 20 && flags & ADDRESS_32BIT != 0 {
         tracing::info!(
             size,
@@ -260,8 +265,16 @@ pub extern "system" fn XMemVirtualAlloc(
     // (This build of the title reserves its 185 MB graphics heap without the
     // 64 KiB page flag, so not as a placeholder: a reservation without
     // commit counts too.)
-    if !at.is_null() && (placeholder || kind & MEM_COMMIT == 0) && constrained && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+    if !at.is_null() && (placeholder || kind & MEM_COMMIT == 0) && constrained {
+        if flags & ADDRESS_32BIT != 0 {
+            LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        } else if flags & GRAPHICS == GRAPHICS
+            && asked & PAGE_GRAPHICS_NOACCESS_BIT == 0
+            && size >= (64 << 20)
+            && size < (8usize << 30)
+        {
+            HIGH_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        }
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -1195,6 +1208,10 @@ fn port_on() -> bool {
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Large 64-bit non-sparse graphics reservations (64 MiB..8 GiB) eligible for
+/// contiguous slice arrangement (`arrange`) so 64-bit view-memory in-place
+/// chunks see `Cover::Run` stretches.
+static HIGH_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
@@ -1221,15 +1238,33 @@ fn arrange_note(base: usize, pages: usize, why: &str) {
 }
 
 fn arrange(base: usize, pages: &[usize]) {
-    let Some((first, bytes)) = LOW_RESERVATIONS
+    if pages.is_empty() {
+        return;
+    }
+    let low = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
-        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
-    else {
-        arrange_note(base, pages.len(), "not in a 32-bit reservation");
-        return;
+        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len);
+    let (first, bytes, is_high) = match low {
+        Some((at, len)) => (at, len, false),
+        None => {
+            if pages.len() < 16 {
+                return;
+            }
+            let Some((at, len)) = HIGH_RESERVATIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
+            else {
+                arrange_note(base, pages.len(), "not in a tracked graphics reservation");
+                return;
+            };
+            (at, len, true)
+        }
     };
     let mut table = page_table_mut();
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
@@ -1237,9 +1272,37 @@ fn arrange(base: usize, pages: &[usize]) {
         arrange_note(base, pages.len(), "no section");
         return;
     };
-    if section.pages * PAGE != bytes
-        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
-    {
+    let all_same_section = pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)));
+    if is_high {
+        if !all_same_section {
+            drop(table);
+            arrange_note(base, pages.len(), "64-bit mapping spans multiple sections");
+            return;
+        }
+        let first_idx = table.pages.get(&pages[0]).map(|s| s.index).unwrap_or(0);
+        let already = pages
+            .iter()
+            .enumerate()
+            .all(|(i, p)| table.pages.get(p).is_some_and(|s| s.index == first_idx + i));
+        if already {
+            drop(table);
+            if pages.len() >= 256 {
+                tracing::info!(
+                    at = format_args!("{base:#x}"),
+                    pages = pages.len(),
+                    mb = (pages.len() * PAGE) >> 20,
+                    "renderer port 1 (64-bit): bulk view mapping already contiguous Cover::Run"
+                );
+            }
+            return;
+        }
+        let want_start = (base - first) / PAGE;
+        if want_start + pages.len() > section.pages {
+            drop(table);
+            arrange_note(base, pages.len(), "64-bit reservation offset past section end");
+            return;
+        }
+    } else if section.pages * PAGE != bytes || !all_same_section {
         let sizes = (section.pages * PAGE, bytes);
         drop(table);
         arrange_note(
@@ -1293,7 +1356,8 @@ fn arrange(base: usize, pages: &[usize]) {
             moved,
             all,
             not_fresh = ARRANGED[1].load(Ordering::Relaxed),
-            "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
+            high64 = is_high,
+            "renderer port 1: graphics pages given their section's slices in address order"
         );
     }
 }
@@ -1406,6 +1470,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    victory_gpu::title_memory_no_inplace(to, len);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1429,6 +1494,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    for &(to, _, len) in ranges {
+        victory_gpu::title_memory_no_inplace(to as usize, len as usize);
+    }
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {

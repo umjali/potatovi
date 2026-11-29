@@ -38,6 +38,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -89,34 +90,333 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// The most title memory in place at once, in bytes
-/// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
-/// memory, also those the title never touched.
+/// Whether contiguous view-memory stretches (`Cover::Run` of a section) may
+/// also be opened in place through our own `MapViewOfFile` view chunks
+/// (`VICTORY_INPLACE_VIEWS=0` disables; on by default whenever `VICTORY_INPLACE >= 1`).
+fn views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// Chunk granularity for pooled in-place heaps (`VICTORY_INPLACE_CHUNK_KB`,
+/// default 2048 = 2 MiB; clamped to a power of two in 64..=16384 KiB).
+fn chunk_size() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let kb = std::env::var("VICTORY_INPLACE_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&kb| kb.is_power_of_two() && (64..=16384).contains(&kb))
+            .unwrap_or(2048);
+        kb << 10
+    })
+}
+
+/// The most title memory locked in place at once by `inplace` chunks, in bytes
+/// (`VICTORY_INPLACE_MB`; defaults to 512 MiB on <=16 GiB RAM systems and 4096 MiB
+/// on larger systems): opening locks the opened chunk pages into the PC's working set.
 fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
+    *MOST.get_or_init(|| {
+        let default_mb = if crate::host::low_host_ram() { 512 } else { 4096 };
+        std::env::var("VICTORY_INPLACE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default_mb)
+            << 20
+    })
 }
 
 /// In place now: windows and their bytes, title buffers and their bytes;
-/// then, since the start: asks turned down because the memory is a view
-/// or not private memory committed whole, because the host refused,
+/// then, since the start: asks turned down because the memory is ineligible
+/// (sparse/tiled, scattered views, uncommitted), because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Bytes currently locked in live `inplace` private & view heaps (tracked via RAII [`ChunkLease`]).
+static LOCKED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Counters for pooled heap reuse: `[0]` private chunks opened, `[1]` view chunks opened,
+/// `[2]` private cache hits, `[3]` view cache hits.
+static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// A buffer placed over title memory, and its heap.
+/// An own `MapViewOfFile` mapping of a section slice that stays alive until every
+/// `ID3D12Heap` opened on it has been released.
+pub(crate) struct OwnedView {
+    pub(crate) base: usize,
+    pub(crate) bytes: usize,
+}
+
+impl OwnedView {
+    pub(crate) fn map(section: usize, offset: u64, bytes: usize) -> Option<Arc<OwnedView>> {
+        // SAFETY: section handle kept alive by xmem while title views exist; offset/len 64 KiB aligned.
+        let base = unsafe {
+            mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes)
+        }
+        .Value as usize;
+        (base != 0).then(|| Arc::new(OwnedView { base, bytes }))
+    }
+}
+
+impl Drop for OwnedView {
+    fn drop(&mut self) {
+        // SAFETY: our own mapping; Backing drops its ID3D12Heap before dropping Arc<OwnedView>.
+        unsafe {
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base as *mut c_void });
+        }
+    }
+}
+
+/// RAII accounting for locked RAM held by an opened in-place heap.
+struct ChunkLease(u64);
+
+impl ChunkLease {
+    fn acquire(bytes: u64, limit: u64) -> Option<Arc<ChunkLease>> {
+        let mut cur = LOCKED_BYTES.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > limit {
+                return None;
+            }
+            match LOCKED_BYTES.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Arc::new(ChunkLease(bytes))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ChunkLease {
+    fn drop(&mut self) {
+        LOCKED_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Backing heap (and optional section view / budget lease) of an in-place buffer.
+///
+/// Field declaration order is load-bearing: `_heap` MUST drop BEFORE `_view` so
+/// D3D12 releases its page locks before `UnmapViewOfFile` runs.
+#[derive(Clone)]
+pub(crate) struct Backing {
+    _heap: ID3D12Heap,
+    _view: Option<Arc<OwnedView>>,
+    _lease: Option<Arc<ChunkLease>>,
+}
+
+// SAFETY: D3D12 heaps are free-threaded; OwnedView and ChunkLease are Send + Sync.
+unsafe impl Send for Backing {}
+unsafe impl Sync for Backing {}
+
+impl Backing {
+    #[cfg(test)]
+    pub(crate) fn from_heap(heap: ID3D12Heap) -> Backing {
+        Backing { _heap: heap, _view: None, _lease: None }
+    }
+
+    pub(crate) fn from_view(heap: ID3D12Heap, view: Arc<OwnedView>) -> Backing {
+        Backing { _heap: heap, _view: Some(view), _lease: None }
+    }
+}
+
+/// A buffer placed over title memory, and its backing heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
-    pub(crate) heap: ID3D12Heap,
+    pub(crate) backing: Backing,
     /// The host GPU address of the title memory's first byte.
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
 }
 
+/// Sparse/tiled reservations (`PAGE_GRAPHICS_NOACCESS`, >=8 GiB virtual spaces,
+/// or `CopyPageMappings` destinations) that must NEVER be opened in-place.
+static NO_INPLACE: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+static NO_INPLACE_ANY: AtomicU64 = AtomicU64::new(0);
+
+/// Permanently excludes `[at, at + len)` from in-place opening (sparse/tiled heaps).
+pub fn title_memory_no_inplace(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (start, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let mut list = NO_INPLACE.write().unwrap_or_else(|e| e.into_inner());
+    if list.iter().any(|&(a, b)| a <= start && end <= b) {
+        return;
+    }
+    // Coalesce touching or overlapping ranges to keep lookups O(1).
+    let mut merged = (start, end);
+    let mut i = 0;
+    while i < list.len() {
+        let (a, b) = list[i];
+        if a <= merged.1 && merged.0 <= b {
+            merged.0 = merged.0.min(a);
+            merged.1 = merged.1.max(b);
+            list.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    list.push(merged);
+    NO_INPLACE_ANY.store(list.len() as u64, Ordering::Release);
+}
+
+pub(crate) fn is_no_inplace(start: u64, len: u64) -> bool {
+    if NO_INPLACE_ANY.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len.max(1));
+    let list = NO_INPLACE.read().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|&(a, b)| a < end && start < b)
+}
+
+struct PrivateChunk {
+    start: u64,
+    end: u64,
+    heap: ID3D12Heap,
+    lease: Arc<ChunkLease>,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for PrivateChunk {}
+
+struct ViewChunk {
+    start: u64,
+    end: u64,
+    section: usize,
+    offset: u64,
+    // Drop order: heap MUST drop BEFORE view!
+    heap: ID3D12Heap,
+    view: Arc<OwnedView>,
+    lease: Arc<ChunkLease>,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for ViewChunk {}
+
+static PRIVATE_CHUNKS: Mutex<Vec<PrivateChunk>> = Mutex::new(Vec::new());
+static PRIVATE_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+static VIEW_CHUNKS: Mutex<Vec<ViewChunk>> = Mutex::new(Vec::new());
+static VIEW_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_bounds(bounds: &[AtomicU64; 2], iter: impl Iterator<Item = (u64, u64)>) {
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for (s, e) in iter {
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    if hi == 0 {
+        bounds[0].store(0, Ordering::Release);
+        bounds[1].store(0, Ordering::Release);
+    } else {
+        bounds[0].store(lo, Ordering::Release);
+        bounds[1].store(hi, Ordering::Release);
+    }
+}
+
+fn forget_private_chunks(at: usize, len: usize) -> usize {
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    if PRIVATE_BOUNDS[1].load(Ordering::Acquire) <= at || PRIVATE_BOUNDS[0].load(Ordering::Acquire) >= end {
+        return 0;
+    }
+    let mut chunks = PRIVATE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = chunks.len();
+    chunks.retain(|c| c.end <= at || c.start >= end);
+    let dropped = before - chunks.len();
+    if dropped > 0 {
+        update_bounds(&PRIVATE_BOUNDS, chunks.iter().map(|c| (c.start, c.end)));
+    }
+    dropped
+}
+
+fn forget_view_chunks(at: usize, len: usize) -> usize {
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    if VIEW_BOUNDS[1].load(Ordering::Acquire) <= at || VIEW_BOUNDS[0].load(Ordering::Acquire) >= end {
+        return 0;
+    }
+    let mut chunks = VIEW_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = chunks.len();
+    chunks.retain(|c| c.end <= at || c.start >= end);
+    let dropped = before - chunks.len();
+    if dropped > 0 {
+        update_bounds(&VIEW_BOUNDS, chunks.iter().map(|c| (c.start, c.end)));
+    }
+    dropped
+}
+
+enum PlaceErr {
+    NotEligible,
+    Budget,
+    Host(windows::core::Error),
+}
+
+/// Whether every page of `[at, at + len)` is committed (used on our own section view).
+pub(crate) fn committed_pages(at: usize, len: usize) -> bool {
+    let mut here = at;
+    while here < at + len {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
+            return false;
+        }
+        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    true
+}
+
+/// If `[at, at + len)` lies inside committed read-write `MEM_PRIVATE` memory,
+/// returns the 64 KiB-aligned committed span `(span_start, span_end)` containing it.
+fn private_span(at: usize, len: usize) -> Option<(u64, u64)> {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    if n == 0
+        || info.State != mem::MEM_COMMIT
+        || info.Type != mem::MEM_PRIVATE
+        || info.Protect != mem::PAGE_READWRITE
+    {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    let reach = base.saturating_add(info.RegionSize);
+    if reach < at.saturating_add(len) {
+        return None;
+    }
+    let lo = base.next_multiple_of(K64) as u64;
+    let hi = (reach & !(K64 - 1)) as u64;
+    (lo <= at as u64 && hi >= (at + len) as u64).then_some((lo, hi))
+}
+
+/// Chooses a chunk `[c_start, c_end)` aligned to `chunk_size()` and clamped to
+/// `[span_start, span_end)` that contains `[at, end)` without overlapping `existing`.
+/// Returns `(c_start, c_end, cacheable)`.
+fn choose_chunk(
+    at: u64,
+    end: u64,
+    span_start: u64,
+    span_end: u64,
+    cs: u64,
+    overlaps: impl Fn(u64, u64) -> bool,
+) -> (u64, u64, bool) {
+    let cell = at & !(cs - 1);
+    if end <= cell.saturating_add(cs) {
+        let c_start = cell.max(span_start);
+        let c_end = cell.saturating_add(cs).min(span_end);
+        if c_start <= at && end <= c_end && !overlaps(c_start, c_end) {
+            return (c_start, c_end, true);
+        }
+    }
+    if !overlaps(at, end) {
+        return (at, end, true);
+    }
+    (at, end, false)
+}
+
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
 /// (nothing was asked of the host), with the host's error if it refused.
+#[cfg(test)]
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
@@ -127,7 +427,124 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, backing: Backing::from_heap(heap), gpu, bias: start - at })
+}
+
+/// Places `[start, start + len)` in a cached private-memory chunk heap (reusing
+/// 2 MiB chunks across neighboring small buffers instead of creating thousands
+/// of individual WDDM heaps).
+fn place_private_chunked(device: &ID3D12Device, start: u64, len: u64, limit: u64) -> Result<Placed, PlaceErr> {
+    let at = start & !(K64 as u64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let bytes = end - at;
+    let mut chunks = PRIVATE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = chunks.iter().find(|c| c.start <= at && end <= c.end) {
+        let buffer = place(device, &c.heap, at - c.start, bytes).map_err(PlaceErr::Host)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+        CHUNK_STATS[2].fetch_add(1, Ordering::Relaxed);
+        return Ok(Placed {
+            buffer,
+            backing: Backing { _heap: c.heap.clone(), _view: None, _lease: Some(c.lease.clone()) },
+            gpu,
+            bias: start - at,
+        });
+    }
+    let Some((span_start, span_end)) = private_span(at as usize, bytes as usize) else {
+        return Err(PlaceErr::NotEligible);
+    };
+    let (c_start, c_end, cacheable) = choose_chunk(at, end, span_start, span_end, chunk_size(), |a, b| {
+        chunks.iter().any(|c| c.start < b && a < c.end)
+    });
+    let chunk_bytes = c_end - c_start;
+    let Some(lease) = ChunkLease::acquire(chunk_bytes, limit) else {
+        return Err(PlaceErr::Budget);
+    };
+    let heap = open(device, From::Part(c_start as usize, chunk_bytes as usize)).map_err(PlaceErr::Host)?;
+    let buffer = place(device, &heap, at - c_start, bytes).map_err(PlaceErr::Host)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    if cacheable {
+        chunks.push(PrivateChunk { start: c_start, end: c_end, heap: heap.clone(), lease: lease.clone() });
+        update_bounds(&PRIVATE_BOUNDS, chunks.iter().map(|c| (c.start, c.end)));
+        CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(Placed {
+        buffer,
+        backing: Backing { _heap: heap, _view: None, _lease: Some(lease) },
+        gpu,
+        bias: start - at,
+    })
+}
+
+/// Places `[start, start + len)` in view memory (`Cover::Run` of a section) via
+/// a cached 2 MiB chunk opened on our own `MapViewOfFile` view of the section.
+/// Because the heap sits on our own view, the title's views stay free to unmap
+/// or guard with `VirtualProtect`.
+fn place_view_chunked(device: &ID3D12Device, start: u64, len: u64, limit: u64) -> Result<Placed, PlaceErr> {
+    let at = start & !(K64 as u64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let bytes = end - at;
+    let Some((s_first, s_bytes, section, s_offset)) = stretch(at as usize, bytes as usize) else {
+        return Err(PlaceErr::NotEligible);
+    };
+    let (s_first, s_end) = (s_first as u64, (s_first + s_bytes) as u64);
+    if s_first > at || s_end < end || !s_offset.is_multiple_of(K64 as u64) {
+        return Err(PlaceErr::NotEligible);
+    }
+    let want_offset = s_offset + (at - s_first);
+    let mut chunks = VIEW_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = chunks.iter().find(|c| {
+        c.start <= at && end <= c.end && c.section == section && c.offset + (at - c.start) == want_offset
+    }) {
+        let buffer = place(device, &c.heap, at - c.start, bytes).map_err(PlaceErr::Host)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+        CHUNK_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return Ok(Placed {
+            buffer,
+            backing: Backing { _heap: c.heap.clone(), _view: Some(c.view.clone()), _lease: Some(c.lease.clone()) },
+            gpu,
+            bias: start - at,
+        });
+    }
+    let (c_start, c_end, cacheable) = choose_chunk(at, end, s_first, s_end, chunk_size(), |a, b| {
+        chunks.iter().any(|c| c.start < b && a < c.end)
+    });
+    let chunk_bytes = c_end - c_start;
+    let chunk_offset = s_offset + (c_start - s_first);
+    let Some(lease) = ChunkLease::acquire(chunk_bytes, limit) else {
+        return Err(PlaceErr::Budget);
+    };
+    let Some(view) = OwnedView::map(section, chunk_offset, chunk_bytes as usize) else {
+        return Err(PlaceErr::NotEligible);
+    };
+    if !committed_pages(view.base, view.bytes) {
+        return Err(PlaceErr::NotEligible);
+    }
+    let heap = open(device, From::Part(view.base, view.bytes)).map_err(PlaceErr::Host)?;
+    let buffer = place(device, &heap, at - c_start, bytes).map_err(PlaceErr::Host)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    if cacheable {
+        chunks.push(ViewChunk {
+            start: c_start,
+            end: c_end,
+            section,
+            offset: chunk_offset,
+            heap: heap.clone(),
+            view: view.clone(),
+            lease: lease.clone(),
+        });
+        update_bounds(&VIEW_BOUNDS, chunks.iter().map(|c| (c.start, c.end)));
+        CHUNK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(Placed {
+        buffer,
+        backing: Backing { _heap: heap, _view: Some(view), _lease: Some(lease) },
+        gpu,
+        bias: start - at,
+    })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -137,28 +554,33 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
+    if is_no_inplace(start, len) {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
-        STATS[6].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let limit = most();
+    let res = match cover(start as usize, len as usize) {
+        Cover::None => place_private_chunked(&host.device, start, len, limit),
+        Cover::Run(..) if views_on() => place_view_chunked(&host.device, start, len, limit),
+        _ => Err(PlaceErr::NotEligible),
+    };
+    match res {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
             Some(placed)
         }
-        Err(None) => {
+        Err(PlaceErr::NotEligible) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             None
         }
-        Err(Some(e)) => {
+        Err(PlaceErr::Budget) => {
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(PlaceErr::Host(e)) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
             }
@@ -182,20 +604,34 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Title memory `[at, at + len)` is about to show something else, or the
-/// title is about to decommit, free or protect it: what is in place there
-/// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew; for
-/// the runtime to call before the title's own `VirtualFree` once it takes
-/// that call over.
+/// Title memory `[at, at + len)` is about to show something else (view remap):
+/// what is in place there is let go (the tables forget it; its heap goes when
+/// the last list and slot that hold it do).
 pub fn title_memory_freeing(at: usize, len: usize) {
-    // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
+    forget_view_chunks(at, len);
+    forget_private_chunks(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
-    STATS[7].fetch_add(gone, Ordering::Relaxed);
+    STATS[7].fetch_add(gone.len() as u64, Ordering::Relaxed);
+}
+
+/// Title memory `[at, at + len)` is about to be freed or decommitted by
+/// `VirtualFree`: drops cached private/view chunks and in-place shadows and
+/// returns `(must_flush, dropped_resource_ptrs)` so the caller can detach
+/// descriptor slots and flush in-flight work before Windows `VirtualFree` runs.
+pub(crate) fn title_memory_freeing_private(at: usize, len: usize) -> (bool, Vec<usize>) {
+    crate::port::forget(at, len);
+    let dropped_private = forget_private_chunks(at, len);
+    let dropped_views = forget_view_chunks(at, len);
+    if dropped_private == 0 && dropped_views == 0 && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+        return (false, Vec::new());
+    }
+    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    STATS[7].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    (dropped_private > 0 || !gone.is_empty(), gone)
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.
@@ -207,16 +643,24 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let c: Vec<u64> = CHUNK_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let locked_mb = LOCKED_BYTES.load(Ordering::Relaxed) >> 20;
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB, {} title buffers {} MB ({} MB locked in {} private + {} view chunks, {}+{} cache hits; no copy, no refresh, no copy-back); \
+         turned down: {} ineligible, {} refused by the host, {} over VICTORY_INPLACE_MB ({} MB); {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        locked_mb,
+        c[0],
+        c[1],
+        c[2],
+        c[3],
         s[4],
         s[5],
         s[6],
+        most() >> 20,
         s[7]
     );
 }
@@ -1521,5 +1965,163 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    /// `title_memory_no_inplace` permanently excludes sparse/tiled ranges and coalesces overlaps.
+    #[test]
+    fn no_inplace_blocks_sparse_and_tiled_ranges() {
+        let base = 0x8_b710_0000usize;
+        title_memory_no_inplace(base, 0x1000_0000);
+        title_memory_no_inplace(base + 0x0800_0000, 0x1000_0000);
+        assert!(is_no_inplace(base as u64, 4096));
+        assert!(is_no_inplace((base + 0x17ff_0000) as u64, 4096));
+        assert!(!is_no_inplace((base - 0x10000) as u64, 4096));
+        assert!(!is_no_inplace((base + 0x1800_0000) as u64, 4096));
+    }
+
+    /// Chunked private in-place pooling packs multiple neighboring small buffers into ONE heap
+    /// and releases cleanly on `forget_private_chunks`.
+    #[test]
+    fn warp_private_chunk_packs_multiple_buffers_into_one_heap() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        // SAFETY: an allocation of the test's own.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let limit = 256 << 20;
+            let a = place_private_chunked(&device, base as u64 + 0x100, 4096, limit).ok().expect("first buffer placed");
+            let hits_before = CHUNK_STATS[2].load(Ordering::Relaxed);
+            let b = place_private_chunked(&device, base as u64 + 2 * K64 as u64 + 0x20, 4096, limit).ok().expect("second buffer placed");
+            assert!(CHUNK_STATS[2].load(Ordering::Relaxed) > hits_before, "second buffer reused the same private chunk heap");
+            let mut rig = Rig::new(&device).unwrap();
+            fill(base.add(0x100), 4096, 11);
+            fill(base.add(2 * K64 + 0x20), 4096, 22);
+            assert!(same(base.add(0x100), &rig.fetch(&a.buffer, a.bias, 4096).unwrap()));
+            assert!(same(base.add(2 * K64 + 0x20), &rig.fetch(&b.buffer, b.bias, 4096).unwrap()));
+            drop((a, b));
+            assert!(forget_private_chunks(base as usize, 8 * K64) >= 1);
+            let freed = (0..200).any(|_| {
+                let ok = mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) != 0;
+                if !ok {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                ok
+            });
+            assert!(freed, "VirtualFree succeeds once chunk and placed buffers are dropped");
+        }
+    }
+
+    /// Chunked view-memory in-place places buffers across contiguous `SEC_RESERVE` views via our own
+    /// `OwnedView`, lets the title unmap/protect its view freely, and unmaps our view on drop.
+    #[test]
+    fn warp_view_chunk_places_buffer_and_unmaps_cleanly_on_forget() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        // SAFETY: section, placeholder and views created and released by this test.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                0,
+                (8 * K64) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let hole = mem::VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                8 * K64,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+            .cast::<u8>();
+            assert!(!hole.is_null());
+            let view = mem::MapViewOfFile3(
+                section,
+                process,
+                hole.cast(),
+                0,
+                8 * K64,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert!(!view.Value.is_null());
+            assert!(!mem::VirtualAlloc(view.Value, 8 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            title_memory_view(hole as usize, 8 * K64, section as usize, 0);
+
+            let limit = 256 << 20;
+            let a = place_view_chunked(&device, hole as u64 + K64 as u64 + 0x80, 4096, limit).ok().expect("view buffer a placed");
+            let hits_before = CHUNK_STATS[3].load(Ordering::Relaxed);
+            let b = place_view_chunked(&device, hole as u64 + 3 * K64 as u64, 4096, limit).ok().expect("view buffer b placed");
+            assert!(CHUNK_STATS[3].load(Ordering::Relaxed) > hits_before, "second view buffer reused the same view chunk");
+
+            let mut rig = Rig::new(&device).unwrap();
+            fill(hole.add(K64 + 0x80), 4096, 33);
+            assert!(same(hole.add(K64 + 0x80), &rig.fetch(&a.buffer, a.bias, 4096).unwrap()));
+            rig.store(&b.buffer, b.bias, &[0x7c; 128]).unwrap();
+            assert!(same(hole.add(3 * K64), &[0x7c; 128]));
+
+            // Title's own view stays free to protect and unmap while our OwnedView heap stands!
+            let mut old = 0u32;
+            assert_ne!(mem::VirtualProtect(hole.cast(), K64, mem::PAGE_READONLY, &mut old), 0);
+            assert_ne!(mem::VirtualProtect(hole.cast(), K64, mem::PAGE_READWRITE, &mut old), 0);
+            assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+
+            drop((a, b));
+            assert!(forget_view_chunks(hole as usize, 8 * K64) >= 1);
+            views_gone(hole as usize, 8 * K64);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// Hardware probe on the default GPU adapter (run manually via `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn hardware_probe_on_default_adapter() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain DXGI adapter query & D3D12 device creation.
+        let (device, adapter) = unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("dxgi factory");
+            let adapter: IDXGIAdapter3 = factory
+                .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                .expect("high-perf adapter");
+            let desc = adapter.GetDesc1().expect("adapter desc");
+            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+            eprintln!("hardware probe adapter: {name}");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("d3d12 device");
+            (device.unwrap(), adapter)
+        };
+        let memory = || -> Option<[u64; 4]> {
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: plain DXGI memory query.
+            unsafe {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).ok()?;
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).ok()?;
+            }
+            Some([local.Budget, local.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        };
+        let p = probe(&device, &memory, 32);
+        for line in &p.lines {
+            eprintln!("hardware probe: {line}");
+        }
+        assert!(p.part_reads && p.part_writes, "hardware GPU reads and writes private memory in place");
+        assert!(p.section_reads && p.section_writes && p.section_outlives_views, "hardware GPU supports section in-place");
     }
 }
