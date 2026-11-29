@@ -3569,45 +3569,26 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
-            // For non-CBV tables, key by content + heap (ignoring ring-buffer
-            // table address) so identical descriptor tables built at different
-            // addresses in the same command list reuse the same dynamic slots.
+            // Content-addressed key by full 32-byte descriptor words + heap (ignoring
+            // ring-buffer table address) so identical descriptor tables built at
+            // different addresses in the same command list reuse the same dynamic
+            // slots and avoid duplicate `defer_constants` CPU copies.
             let has_half = half.iter().any(|&(s, _)| s == slot);
-            let has_cbv = entries().any(|u| u.kind == ResourceType::Cbv);
             let key = {
                 let mut h = RecordHash::default();
-                if has_cbv {
-                    if has_half {
-                        for k in 0..n {
-                            let at = table + u64::from(k) * 32;
-                            // SAFETY: a descriptor slot in title memory.
-                            h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                            h.add([u32::from(half.contains(&(slot, k * 8))), 0, 0]);
-                        }
-                    } else {
-                        for k in 0..n {
-                            let at = table + u64::from(k) * 32;
-                            // SAFETY: a descriptor slot in title memory.
-                            h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                        }
-                    }
-                    (table, n, h.0)
-                } else {
-                    for k in 0..n {
-                        let at = table + u64::from(k) * 32;
-                        // SAFETY: a full 32-byte descriptor slot in title memory.
-                        let w = unsafe { (at as *const [u32; 8]).read_unaligned() };
-                        h.add([w[0], w[1], w[2]]);
-                        h.add([w[3], w[4], w[5]]);
-                        h.add([
-                            w[6],
-                            w[7],
-                            if has_half { u32::from(half.contains(&(slot, k * 8))) } else { 0 },
-                        ]);
-                    }
-                    (heap.start, n, h.0)
+                for k in 0..n {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: a full 32-byte descriptor slot in title memory.
+                    let w = unsafe { (at as *const [u32; 8]).read_unaligned() };
+                    h.add([w[0], w[1], w[2]]);
+                    h.add([w[3], w[4], w[5]]);
+                    h.add([
+                        w[6],
+                        w[7],
+                        if has_half { u32::from(half.contains(&(slot, k * 8))) } else { 0 },
+                    ]);
                 }
+                (heap.start, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (used.as_ptr() as usize, used.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -3756,13 +3737,14 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    let gpu = shadow.gpu(address);
+                                    if host.constant_raw_at(index, &shadow.buffer, gpu, size) {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
-                                    crate::port_cbv::copied(false);
+                                    crate::port_cbv::copied(false, crate::port_cbv::raw_ok(gpu));
                                 }
-                                None => crate::port_cbv::copied(true),
+                                None => crate::port_cbv::copied(true, false),
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {

@@ -65,8 +65,11 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// `PAGE_WRITECOMBINE`).
 const HOST_PROTECTION: u32 = 0x1ff;
 const PAGE_WRITECOMBINE_BIT: u32 = 0x400;
-const PAGE_GPU_READONLY_BIT: u32 = 0x1_0000;
+const PAGE_GRAPHICS_NOACCESS_BIT: u32 = 0x800;
+const PAGE_GPU_READONLY_BIT: u32 = 0x1000;
+const PAGE_GRAPHICS_READWRITE_BIT: u32 = 0x2000;
 const PAGE_GPU_COHERENT_BIT: u32 = 0x2_0000;
+const PAGE_GRAPHICS_NOCACHE_BIT: u32 = 0x4_0000;
 
 /// Recorded Xbox GDK memory intent for a virtual allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +81,20 @@ pub struct GdkMemClass {
 }
 
 impl GdkMemClass {
+    pub const fn gpu_noaccess(self) -> bool {
+        self.raw_protect & PAGE_GRAPHICS_NOACCESS_BIT != 0
+    }
     pub const fn gpu_readonly(self) -> bool {
         self.raw_protect & PAGE_GPU_READONLY_BIT != 0
     }
+    pub const fn gpu_readwrite(self) -> bool {
+        self.raw_protect & PAGE_GRAPHICS_READWRITE_BIT != 0
+    }
     pub const fn gpu_coherent(self) -> bool {
         self.raw_protect & PAGE_GPU_COHERENT_BIT != 0
+    }
+    pub const fn gpu_nocache(self) -> bool {
+        self.raw_protect & PAGE_GRAPHICS_NOCACHE_BIT != 0
     }
     pub const fn write_combine(self) -> bool {
         self.raw_protect & PAGE_WRITECOMBINE_BIT != 0

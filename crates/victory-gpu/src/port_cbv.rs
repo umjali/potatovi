@@ -47,9 +47,11 @@ pub(crate) fn in_place_on() -> bool {
 }
 
 /// Since the last line: tables' constant buffers given in place, their bytes;
-/// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// copied as before because not in place, because not aligned for this host
+/// (16 bytes with raw twins, 256 without), because 16-byte aligned on a host
+/// without twins (needs raw table CBVs); title slots' constant buffers whose
+/// twin is a raw view.
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -58,9 +60,17 @@ pub(crate) fn in_place(size: u32) {
 }
 
 /// A table's constant buffer was copied as before: `aligned` false when it
-/// is in place but not on 16 bytes.
-pub(crate) fn copied(aligned: bool) {
-    STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+/// is in place but misaligned for the host; `raw16` true when it IS 16-byte
+/// aligned (so only a 256-byte CBV host without raw twins refused it).
+pub(crate) fn copied(aligned: bool, raw16: bool) {
+    if aligned {
+        STATS[2].fetch_add(1, Relaxed);
+    } else {
+        STATS[3].fetch_add(1, Relaxed);
+        if raw16 {
+            STATS[5].fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// A title slot's constant buffer view got a raw twin.
@@ -82,11 +92,12 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); copied as before: {:.0} not in place, {:.0} unaligned ({:.0} on 16B); {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
+        s[5],
         s[4],
     );
 }

@@ -46,8 +46,25 @@ fn texture_block_bytes() -> u64 {
         }
     })
 }
+/// Bytes of a small-texture VRAM block (4 MiB) for textures `<= SMALL_TEXTURE_MAX`.
+/// Keeps the ~85% small textures (<= 256 KiB) out of 16 MiB blocks so single
+/// persistent icons/mips never trap 15+ MiB of dead VRAM holes, and evicted
+/// small textures empty whole 4 MiB heaps 4x faster.
+const SMALL_TEXTURE_BLOCK: u64 = 4 << 20;
+/// Largest texture allocation (bytes) routed to `SMALL_TEXTURES`.
+const SMALL_TEXTURE_MAX: u64 = 256 << 10;
+
+fn texture_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SPLIT").is_none_or(|v| v != "0"))
+}
+
 /// Blocks with nothing in them that are kept under memory pressure.
 const SPARE: usize = 2;
+/// Empty small-texture blocks kept under memory pressure (1 = 4 MiB).
+const SMALL_SPARE: usize = 1;
+/// Empty small-texture blocks kept with headroom (2 = 8 MiB).
+const SMALL_SPARE_KEPT: usize = 2;
 /// Empty staging blocks kept under memory pressure (1 = 64 MiB of Shared GPU Memory).
 const STAGING_SPARE: usize = 1;
 /// The same while the card has room ([`room`]): 4 GiB of them on >6 GiB cards.
@@ -61,6 +78,8 @@ const STAGING_KEPT: usize = 8;
 const STAGING_KEPT_SMALL_VRAM: usize = 2;
 /// How many empty texture blocks are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// How many empty small-texture blocks are kept now.
+static SMALL_SPARES: AtomicUsize = AtomicUsize::new(SMALL_SPARE);
 /// How many empty staging blocks (Shared GPU Memory) are kept now.
 static STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_SPARE);
 
@@ -71,11 +90,14 @@ static STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let keep = crate::host::keep_freed();
     let tex_spares = spares(memory, keep);
+    let small_spares = if tex_spares > SPARE { SMALL_SPARE_KEPT } else { SMALL_SPARE };
     let stg_spares = staging_spares(memory, keep);
     SPARES.store(tex_spares, Ordering::Relaxed);
+    SMALL_SPARES.store(small_spares, Ordering::Relaxed);
     STAGING_SPARES.store(stg_spares, Ordering::Relaxed);
     let t = now();
     lock(&TEXTURES).rested_with(t, tex_spares);
+    lock(&SMALL_TEXTURES).rested_with(t, small_spares);
     lock(&STAGING).rested_with(t, stg_spares);
 }
 
@@ -392,36 +414,41 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_limit(SPARE_KEPT, 0, &SPARES));
+static SMALL_TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_limit(SMALL_SPARE_KEPT, SMALL_TEXTURE_BLOCK, &SMALL_SPARES));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, STAGING_BLOCK, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
+/// Bytes of the pieces textures hold now (both large and small texture pools).
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    let mut pool = lock(&TEXTURES);
-    let bsize = pool.bsize();
-    (pool.blocks() as u64 * bsize).saturating_sub(HELD.load(Ordering::Relaxed))
+    let total = texture_blocks_total_bytes();
+    total.saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
-/// Bytes of the card's memory in texture blocks.
+/// Bytes of the card's memory in texture blocks (large + small size-class pools).
 pub(crate) fn texture_blocks_total_bytes() -> u64 {
-    let mut tex = lock(&TEXTURES);
-    tex.blocks() as u64 * tex.bsize()
+    let large = {
+        let mut tex = lock(&TEXTURES);
+        tex.blocks() as u64 * tex.bsize()
+    };
+    let small = {
+        let mut sm = lock(&SMALL_TEXTURES);
+        sm.blocks() as u64 * sm.bsize()
+    };
+    large + small
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    let mut tex = lock(&TEXTURES);
-    let tb = tex.bsize();
-    let tex_mb = tex.blocks() as u64 * (tb >> 20);
-    drop(tex);
+    let tex_mb = texture_blocks_total_bytes() >> 20;
     [tex_mb, lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20)]
 }
 
@@ -466,6 +493,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -503,7 +531,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            let pool = if gone.small { &SMALL_TEXTURES } else { &TEXTURES };
+            lock(pool).give(gone.piece, now());
         }
         left
     }
@@ -547,8 +576,13 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -588,9 +622,11 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let tex_block = texture_block_bytes();
+    let use_small = texture_split() && info.SizeInBytes <= SMALL_TEXTURE_MAX;
+    let target_pool = if use_small { &SMALL_TEXTURES } else { &TEXTURES };
+    let tex_block = if use_small { SMALL_TEXTURE_BLOCK } else { texture_block_bytes() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(target_pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: tex_block,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -617,19 +653,20 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, use_small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 crate::book::block(&heap, &made, piece.start, tex_block);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(target_pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                        "; piece {:#x}+{:#x} of {} block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
                         piece.start,
                         piece.len,
+                        if use_small { "small" } else { "large" },
                         piece.block,
                         heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
@@ -640,7 +677,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(target_pool).give(piece, now());
             None
         }
     }
@@ -768,13 +805,55 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-        let resting = || lock(&TEXTURES).resting.len();
+        let resting = || lock(&TEXTURES).resting.len() + lock(&SMALL_TEXTURES).resting.len();
         let before = resting();
         let other = t.clone();
         drop(t);
         assert_eq!(resting(), before);
         drop(other);
         assert_eq!(resting(), before + 1);
+    }
+
+    #[test]
+    fn small_pool_reclaims_4mib_blocks_independently() {
+        static CAP: AtomicUsize = AtomicUsize::new(1);
+        let mut small: Pool<u32> = Pool::with_limit(2, SMALL_TEXTURE_BLOCK, &CAP);
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        // Fill two 4 MiB blocks with 64 KiB small textures (64 per block = 128 total).
+        let mut block1 = Vec::new();
+        let mut block2 = Vec::new();
+        for _ in 0..64 {
+            let (p, id, _) = small.take(64 << 10, 64 << 10, 0, make).unwrap();
+            assert_eq!(id, 1);
+            block1.push(p);
+        }
+        for _ in 0..64 {
+            let (p, id, _) = small.take(64 << 10, 64 << 10, 0, make).unwrap();
+            assert_eq!(id, 2);
+            block2.push(p);
+        }
+        assert_eq!(small.blocks(), 2);
+        // Free block 2 completely while 1 small texture stays alive in block 1.
+        for p in block2 {
+            small.give(p, 10);
+        }
+        // Keep cap at 0 empty spares so block 2 is reclaimed immediately after REST.
+        small.rested_with(10 + REST, 0);
+        assert_eq!(small.blocks(), 1, "emptied 4 MiB block must return to D3D12 immediately");
+        for p in block1 {
+            small.give(p, 20);
+        }
+        small.rested_with(20 + REST, 1);
+        assert_eq!(small.blocks(), 1, "one spare 4 MiB block kept");
+    }
+
+    #[test]
+    fn staging_piece_starts_zeroed() {
+        let Some(host) = crate::host::host() else { return };
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
             let (piece, _, at, data) = staging(host, 4096).unwrap();

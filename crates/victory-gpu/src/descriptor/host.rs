@@ -3028,12 +3028,26 @@ impl HostHeap {
     /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
+        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width) else {
             return false;
         };
+        let Some(twin) = self.twin(index) else {
+            // Hosts capped at 1M shader-visible views (NVIDIA) have no raw twins,
+            // so translated shaders read table CBVs as standard D3D12 CBVs from
+            // slot `index`. Bind in-place whenever the Port 1 address is 256-byte
+            // aligned and fits in the buffer (zero CPU copy, zero scratch upload).
+            let need = constant_bytes(size);
+            if need == 0 || !gpu.is_multiple_of(256) || u64::from(need) > width - offset {
+                return false;
+            }
+            self.constant_at(index, buffer, gpu, size);
+            return true;
+        };
+        if !crate::port_cbv::raw_ok(offset) {
+            return false;
+        }
         let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
         if bytes == 0 {
             return false;

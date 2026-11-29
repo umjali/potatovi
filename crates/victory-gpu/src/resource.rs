@@ -2163,13 +2163,17 @@ pub(crate) fn let_go_idle() {
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // Strict per-sweep wall-clock budget (2.5 ms): prevents 100-160+ ms submit
+    // thread freezes when retiring hundreds of D3D12 textures at once, while
+    // smoothly amortizing eviction across consecutive frames.
+    const MAX_SWEEP_US: u128 = 2_500;
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole {
         usize::MAX
     } else {
         PART
@@ -2180,6 +2184,12 @@ pub(crate) fn let_go_idle() {
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+            break;
+        }
+        if !whole && lock_checks > 0 && lock_checks.is_multiple_of(32) && began.elapsed().as_micros() >= MAX_SWEEP_US {
+            if part == PART {
+                FROM.store(at, Relaxed);
+            }
             break;
         }
         looked += 1;
