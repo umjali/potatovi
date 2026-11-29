@@ -261,7 +261,7 @@ fn main() -> Result<()> {
             if shaders_only {
                 warm::shaders_only(jobs)
             } else if library {
-                warm::into_library(jobs)
+                warm::into_library(jobs, used)
             } else {
                 warm::run(jobs, limit, again, used, these)
             }

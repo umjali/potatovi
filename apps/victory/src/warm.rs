@@ -196,7 +196,7 @@ pub fn shaders_only(jobs: Option<usize>) -> Result<()> {
 /// Populates and saves `host-pipelines.bin` (native GPU SASS pipeline library)
 /// for all early (gameplay-used) and slow pipelines so the title loads them
 /// directly at startup with zero compilation or translation.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>, used_only: bool) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -209,12 +209,13 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || (!used_only && slow.contains(key)))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
-    println!("into the pipeline library: {} pipelines (early and slow), {threads} threads", all.len());
+    let label = if used_only { "early/used only" } else { "early and slow" };
+    println!("into the pipeline library: {} pipelines ({label}), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
