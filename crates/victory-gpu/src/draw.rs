@@ -956,6 +956,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
+        // In-place buffers (VICTORY_INPLACE=2 / VICTORY_PORT_CONSTANTS=1) never
+        // need CPU->GPU refreshes; skip storing them in `HEAP_BUFFER_RANGES`
+        // unless they are picked UAVs tracked by `crate::picked`.
+        if shadow.in_place() && !written {
+            return None;
+        }
         Some(((shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.
@@ -998,6 +1004,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
+        if shadow.in_place() {
+            continue;
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
         span.1 = span.1.min(*from);
