@@ -2165,14 +2165,17 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 }
 
 /// Whether `groups` in an enhanced `Barrier()` call needs a global `UAV_BARRIER`.
-/// Opt-in via `VICTORY_SMART_BARRIERS=1` (default OFF: compute skinning uses
-/// enhanced barriers whose buffer/compute syncs must not be skipped). When on,
-/// only pure non-compute texture barriers (`kind == 1`, no `COMMON`/`UAV` access
-/// and no compute/all-shading sync) are skipped.
+/// Uses the exact Xbox Scarlett `d3d12_xs.h` ABI:
+/// - `D3D12_BARRIER_ACCESS_COMMON = 0`, `UNORDERED_ACCESS = 0x10`
+/// - `D3D12_BARRIER_SYNC_DEPTH_STENCIL = 0x20`, `RENDER_TARGET = 0x40`,
+///   `COPY = 0x200`, `RESOLVE = 0x400`
+/// Controlled by `VICTORY_SMART_BARRIERS` (default ON; `0` restores unconditional
+/// global `UAV_BARRIER`). Skips ONLY pure fixed-function texture/buffer barriers
+/// that cannot follow a shader UAV write (never skips compute skinning!).
 #[cfg(windows)]
 fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
     static SMART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SMART.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_some_and(|v| v == "1")) {
+    if !*SMART.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_none_or(|v| v != "0")) {
         return true;
     }
     if groups.is_null() {
@@ -2184,26 +2187,32 @@ fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
         num: u32,
         ptr: *const u8,
     }
+    // Exact Xbox Scarlett `d3d12_xs.h` enum values (differs from PC `d3d12.h`!).
     const ACCESS_COMMON: u32 = 0;
-    const ACCESS_UAV: u32 = 0x80;
+    const ACCESS_UAV: u32 = 0x10;
     // SyncBefore bits that can never follow a compute/shader UAV write:
-    // RENDER_TARGET (0x20), DEPTH_STENCIL (0x40), COPY (0x1000).
-    const PURE_FIXED_FUNC_SYNC: u32 = 0x20 | 0x40 | 0x1000;
+    // DEPTH_STENCIL (0x20), RENDER_TARGET (0x40), COPY (0x200), RESOLVE (0x400).
+    const PURE_FIXED_FUNC_SYNC: u32 = 0x20 | 0x40 | 0x200 | 0x400;
     // SAFETY: title passes `count` valid D3D12_BARRIER_GROUP entries.
     let slice = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
     for g in slice {
         if g.num == 0 {
             continue;
         }
-        // Only skip pure TEXTURE barriers (kind == 1); GLOBAL (0) and BUFFER (2)
-        // order compute skinning and indirect buffers.
-        if g.kind != 1 || g.ptr.is_null() || g.num > 4096 {
+        // D3D12_TEXTURE_BARRIER = 64 B, D3D12_BUFFER_BARRIER = 40 B.
+        // GLOBAL (0) always emits a global UAV barrier conservatively.
+        let stride: usize = match g.kind {
+            1 => 64,
+            2 => 40,
+            _ => return true,
+        };
+        if g.ptr.is_null() || g.num > 4096 {
             return true;
         }
         for i in 0..(g.num as usize) {
-            // SAFETY: D3D12_TEXTURE_BARRIER is 64 B; SyncBefore is at +0, AccessBefore at +8.
-            let sync_before = unsafe { g.ptr.add(i * 64).cast::<u32>().read_unaligned() };
-            let access_before = unsafe { g.ptr.add(i * 64 + 8).cast::<u32>().read_unaligned() };
+            // SAFETY: SyncBefore is at +0, AccessBefore at +8 in both structs.
+            let sync_before = unsafe { g.ptr.add(i * stride).cast::<u32>().read_unaligned() };
+            let access_before = unsafe { g.ptr.add(i * stride + 8).cast::<u32>().read_unaligned() };
             if sync_before == 0
                 || (sync_before & !PURE_FIXED_FUNC_SYNC) != 0
                 || access_before == ACCESS_COMMON
