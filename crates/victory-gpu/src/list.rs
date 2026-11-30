@@ -2236,11 +2236,19 @@ fn barrier_groups_host_uavs(count: u32, groups: *const u8) -> Vec<Barrier> {
                     if title_res.is_null() {
                         return vec![UAV_BARRIER];
                     }
-                    let host_ptr: Option<This> = crate::resource::twin_resource(title_res)
-                        .or_else(|| crate::resource::host_resource(title_res))
-                        .map(|r| r.as_raw().cast_const().cast());
-                    match host_ptr {
-                        Some(p) => {
+                    let host_res = crate::resource::twin_resource(title_res)
+                        .or_else(|| crate::resource::host_resource(title_res));
+                    match host_res {
+                        Some(r) => {
+                            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                            // D3D12 requires ALLOW_UNORDERED_ACCESS on a named UAV barrier resource
+                            // (otherwise CommandList::Close fails with E_INVALIDARG 0x80070057).
+                            // SAFETY: live ID3D12Resource.
+                            let flags = unsafe { r.GetDesc() }.Flags;
+                            if !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                                continue;
+                            }
+                            let p: This = r.as_raw().cast_const().cast();
                             if !out.iter().any(|b| b.first == p) {
                                 out.push(Barrier { kind: 2, flags: 0, first: p, second: 0, last: 0 });
                             }
