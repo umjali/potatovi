@@ -2164,22 +2164,28 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
-/// Whether `groups` in an enhanced `Barrier()` call needs a global `UAV_BARRIER`.
-/// Uses the exact Xbox Scarlett `d3d12_xs.h` ABI:
+/// Translates an enhanced `Barrier(count, groups)` call using the exact Xbox
+/// Scarlett `d3d12_xs.h` ABI into minimal host D3D12 UAV barriers:
 /// - `D3D12_BARRIER_ACCESS_COMMON = 0`, `UNORDERED_ACCESS = 0x10`
 /// - `D3D12_BARRIER_SYNC_DEPTH_STENCIL = 0x20`, `RENDER_TARGET = 0x40`,
 ///   `COPY = 0x200`, `RESOLVE = 0x400`
-/// Controlled by `VICTORY_SMART_BARRIERS` (default ON; `0` restores unconditional
-/// global `UAV_BARRIER`). Skips ONLY pure fixed-function texture/buffer barriers
-/// that cannot follow a shader UAV write (never skips compute skinning!).
+/// - `D3D12_TEXTURE_BARRIER` (64 B): `SyncBefore` +0, `AccessBefore` +8, `pResource` +24
+/// - `D3D12_BUFFER_BARRIER` (40 B): `SyncBefore` +0, `AccessBefore` +8, `pResource` +16
+///
+/// Controlled by `VICTORY_SMART_BARRIERS` (default ON; `0` emits an unconditional
+/// global `UAV_BARRIER(NULL)`). Pure fixed-function RT/DSV/Copy/Resolve barriers
+/// are skipped; texture UAV barriers emit **per-resource** `UAV_BARRIER(host)` so
+/// independent GPU passes overlap; buffer/global UAV barriers keep a global UAV
+/// barrier (safe for compute skinning and shadow buffers).
 #[cfg(windows)]
-fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
+fn barrier_groups_host_uavs(count: u32, groups: *const u8) -> Vec<Barrier> {
+    use windows::core::Interface;
     static SMART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*SMART.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_none_or(|v| v != "0")) {
-        return true;
+        return vec![UAV_BARRIER];
     }
     if groups.is_null() {
-        return true;
+        return vec![UAV_BARRIER];
     }
     #[repr(C)]
     struct BarrierGroup {
@@ -2187,49 +2193,84 @@ fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
         num: u32,
         ptr: *const u8,
     }
-    // Exact Xbox Scarlett `d3d12_xs.h` enum values (differs from PC `d3d12.h`!).
     const ACCESS_COMMON: u32 = 0;
     const ACCESS_UAV: u32 = 0x10;
-    // SyncBefore bits that can never follow a compute/shader UAV write:
-    // DEPTH_STENCIL (0x20), RENDER_TARGET (0x40), COPY (0x200), RESOLVE (0x400).
     const PURE_FIXED_FUNC_SYNC: u32 = 0x20 | 0x40 | 0x200 | 0x400;
+    let needs_uav = |sync_before: u32, access_before: u32| -> bool {
+        sync_before == 0
+            || (sync_before & !PURE_FIXED_FUNC_SYNC) != 0
+            || access_before == ACCESS_COMMON
+            || (access_before & ACCESS_UAV) != 0
+    };
     // SAFETY: title passes `count` valid D3D12_BARRIER_GROUP entries.
     let slice = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    let mut out: Vec<Barrier> = Vec::new();
     for g in slice {
         if g.num == 0 {
             continue;
         }
-        // D3D12_TEXTURE_BARRIER = 64 B, D3D12_BUFFER_BARRIER = 40 B.
-        // GLOBAL (0) always emits a global UAV barrier conservatively.
-        let stride: usize = match g.kind {
-            1 => 64,
-            2 => 40,
-            _ => return true,
-        };
         if g.ptr.is_null() || g.num > 4096 {
-            return true;
+            return vec![UAV_BARRIER];
         }
-        for i in 0..(g.num as usize) {
-            // SAFETY: SyncBefore is at +0, AccessBefore at +8 in both structs.
-            let sync_before = unsafe { g.ptr.add(i * stride).cast::<u32>().read_unaligned() };
-            let access_before = unsafe { g.ptr.add(i * stride + 8).cast::<u32>().read_unaligned() };
-            if sync_before == 0
-                || (sync_before & !PURE_FIXED_FUNC_SYNC) != 0
-                || access_before == ACCESS_COMMON
-                || (access_before & ACCESS_UAV) != 0
-            {
-                return true;
+        match g.kind {
+            0 => {
+                // D3D12_GLOBAL_BARRIER (16 B): global UAV sync if needed.
+                for i in 0..(g.num as usize) {
+                    let sync_before = unsafe { g.ptr.add(i * 16).cast::<u32>().read_unaligned() };
+                    let access_before = unsafe { g.ptr.add(i * 16 + 8).cast::<u32>().read_unaligned() };
+                    if needs_uav(sync_before, access_before) {
+                        return vec![UAV_BARRIER];
+                    }
+                }
             }
+            1 => {
+                // D3D12_TEXTURE_BARRIER (64 B): emit per-resource UAV barrier when host resource exists.
+                for i in 0..(g.num as usize) {
+                    let base = unsafe { g.ptr.add(i * 64) };
+                    let sync_before = unsafe { base.cast::<u32>().read_unaligned() };
+                    let access_before = unsafe { base.add(8).cast::<u32>().read_unaligned() };
+                    if !needs_uav(sync_before, access_before) {
+                        continue;
+                    }
+                    let title_res = unsafe { base.add(24).cast::<This>().read_unaligned() };
+                    if title_res.is_null() {
+                        return vec![UAV_BARRIER];
+                    }
+                    let host_ptr: Option<This> = crate::resource::twin_resource(title_res)
+                        .or_else(|| crate::resource::host_resource(title_res))
+                        .map(|r| r.as_raw().cast_const().cast());
+                    match host_ptr {
+                        Some(p) => {
+                            if !out.iter().any(|b| b.first == p) {
+                                out.push(Barrier { kind: 2, flags: 0, first: p, second: 0, last: 0 });
+                            }
+                        }
+                        None => return vec![UAV_BARRIER],
+                    }
+                }
+            }
+            2 => {
+                // D3D12_BUFFER_BARRIER (40 B): buffers use shadow/in-place copies; keep global UAV barrier.
+                for i in 0..(g.num as usize) {
+                    let base = unsafe { g.ptr.add(i * 40) };
+                    let sync_before = unsafe { base.cast::<u32>().read_unaligned() };
+                    let access_before = unsafe { base.add(8).cast::<u32>().read_unaligned() };
+                    if needs_uav(sync_before, access_before) {
+                        return vec![UAV_BARRIER];
+                    }
+                }
+            }
+            _ => return vec![UAV_BARRIER],
         }
     }
-    false
+    out
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+/// first, so only their ordering matters: per-resource texture UAV barriers
+/// and global buffer/global UAV barriers where needed.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -2245,13 +2286,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        if !barrier_groups_need_uav(count, groups) {
+        let host = barrier_groups_host_uavs(count, groups);
+        if host.is_empty() {
             return;
         }
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: `Barrier` has the exact layout of `D3D12_RESOURCE_BARRIER`;
+        // borrowed resource pointers remain live for the open list.
+        let barriers = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len()) };
         // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
+        unsafe { list.list.barriers(barriers) };
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
