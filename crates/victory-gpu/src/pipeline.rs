@@ -337,18 +337,11 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::Skin
     } else if has(b"CS_RaytracingResolve") {
         RayOnly::Resolve
-    } else if has(b"CS_ScreenProbes_ActivateRays") || has(b"CS_RayBudgeting") {
+    } else if has(b"CS_ScreenProbes_ActivateRays") {
         RayOnly::Activate
-    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH"))
-        || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels"))
-        || has(b"CS_RefractionRayEstimation")
-    {
+    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH")) || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels")) {
         RayOnly::Trace
-    } else if has(b"CS_GenerateShadowMasks_Raytraced")
-        || has(b"CS_GenerateShadowMasks_HairOnly")
-        || has(b"CS_RTShadowTrace")
-        || has(b"CS_RaytraceShadows")
-    {
+    } else if has(b"CS_GenerateShadowMasks_Raytraced") || has(b"CS_RTShadowTrace") || has(b"CS_RaytraceShadows") {
         RayOnly::ShadowMask
     } else if has(b"slod") || has(b"SLOD") || has(b"tree_imposter") || has(b"TreeImposter") || has(b"grass") || has(b"Grass") {
         RayOnly::LowDrawDistance
