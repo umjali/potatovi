@@ -1300,10 +1300,13 @@ fn arrange(base: usize, pages: &[usize]) {
             }
             return;
         }
-        let want_start = (base - first) / PAGE;
-        if want_start + pages.len() > section.pages {
+        // Pick a contiguous slice range inside `section`: prefer `(base - first) / PAGE`
+        // when it fits, otherwise wrap modulo `section.pages` (clamped so `pages.len()`
+        // stays inside the section) so multi-section 64-bit reservations (`0x9b6000000`,
+        // `0xac20c0000`) still form contiguous `Cover::Run` stretches for `INPLACE=2`.
+        if pages.len() > section.pages {
             drop(table);
-            arrange_note(base, pages.len(), "64-bit reservation offset past section end");
+            arrange_note(base, pages.len(), "64-bit mapping larger than section");
             return;
         }
     } else if section.pages * PAGE != bytes || !all_same_section {
@@ -1327,9 +1330,41 @@ fn arrange(base: usize, pages: &[usize]) {
         .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
         .map(|(&number, s)| (s.index, number))
         .collect();
+    let want_base = if is_high {
+        let raw = (base - first) / PAGE;
+        if raw + pages.len() <= section.pages {
+            raw
+        } else {
+            // Find a fresh contiguous run of `pages.len()` slices inside `section`.
+            let limit = section.pages - pages.len();
+            let mut found = None;
+            let mut run = 0usize;
+            for idx in 0..section.pages {
+                if fresh(idx) {
+                    run += 1;
+                    if run >= pages.len() {
+                        found = Some(idx + 1 - pages.len());
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            match found {
+                Some(start) if start <= limit => start,
+                _ => {
+                    drop(table);
+                    arrange_note(base, pages.len(), "64-bit section has no fresh contiguous run");
+                    return;
+                }
+            }
+        }
+    } else {
+        (base - first) / PAGE
+    };
     let mut moved = 0u64;
     for (i, number) in pages.iter().enumerate() {
-        let want = (base - first) / PAGE + i;
+        let want = want_base + i;
         let Some(have) = table.pages.get(number).map(|s| s.index) else {
             continue;
         };
