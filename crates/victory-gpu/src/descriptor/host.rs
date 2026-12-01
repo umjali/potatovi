@@ -2408,7 +2408,7 @@ impl HostHeap {
             return false;
         }
         let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
-        matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
+        matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture_kind(&a, &b))
     }
 
     /// Slot `index` is made from the record at `handle` (what it is now)
@@ -5281,6 +5281,22 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
             // part of what a texture is: `crate::resource::texture_at`.)
             let same = |from: usize, to: usize| resource[from..to] == other[from..to];
             resource[0] != 1 && resource[0] == other[0] && same(2, 13) && desc[10..12] == other_desc[10..12]
+        }
+        _ => false,
+    }
+}
+
+/// Whether both are shader views of compatible placed textures (same dimension,
+/// array/depth, and DXGI format): keeps showing the previous live SRV while a
+/// newly streamed LOD allocation uploads, preventing black/red LOD face flashes
+/// (from NVIctory).
+fn same_placed_texture_kind(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Placed(false, resource, _), View::Placed(false, other, _)) => {
+            resource[0] != 1
+                && resource[0] == other[0]
+                && resource[7] == other[7]
+                && resource[8] == other[8]
         }
         _ => false,
     }
