@@ -2199,6 +2199,42 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
+/// Xbox GDKX `xmem.h` protection classes recorded at allocation time as
+/// `(start, end, raw_protect)` for split-memory routing (Unified Xbox RAM →
+/// PC Dedicated VRAM vs Zero-Copy GPU-Visible RAM).
+static GDK_MEM_RANGES: RwLock<Vec<(u64, u64, u32)>> = RwLock::new(Vec::new());
+static SPLIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Records Xbox GDKX protection bits for `[at, at + len)` (from `xmem.rs`).
+pub fn title_memory_gdk_class(at: usize, len: usize, raw_protect: u32) {
+    if len == 0 || raw_protect & 0x6_3c00 == 0 {
+        return;
+    }
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = GDK_MEM_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to, _)| to <= start || from >= end);
+    all.push((start, end, raw_protect));
+}
+
+/// Returns the GDKX `raw_protect` bits for `[start, start + len)`, or `0` if none.
+fn gdk_mem_protect(start: u64, len: u64) -> u32 {
+    let end = start.saturating_add(len.max(1));
+    let all = GDK_MEM_RANGES.read().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .rev()
+        .find(|&&(from, to, _)| from <= start && end <= to)
+        .map_or(0, |&(_, _, prot)| prot)
+}
+
+/// Whether GDKX split-memory routing (`VICTORY_SPLIT_MEMORY`, default ON) is active.
+/// Routes `PAGE_GPU_COHERENT` / `PAGE_GRAPHICS_NOCACHE` directly to zero-copy
+/// GPU-visible RAM (`INPLACE`), and `PAGE_WRITECOMBINE | PAGE_GRAPHICS_READWRITE`
+/// (>= 1 MiB) to dedicated GDDR6 VRAM (`card` buffers).
+fn split_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_MEMORY").is_none_or(|v| v != "0"))
+}
+
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
@@ -2211,11 +2247,20 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// write-combined and GDKX protection regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     all.retain(|&(from, to)| {
+        if len == 0 {
+            from != at
+        } else {
+            to <= at || from >= end
+        }
+    });
+    drop(all);
+    let mut gdk = GDK_MEM_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    gdk.retain(|&(from, to, _)| {
         if len == 0 {
             from != at
         } else {
@@ -5328,7 +5373,51 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        // GDKX split-memory routing (`VICTORY_SPLIT_MEMORY`, default ON):
+        // - `PAGE_GPU_COHERENT (0x20000)` / `PAGE_GRAPHICS_NOCACHE (0x40000)` ->
+        //   shared CPU+GPU coherent pools (`0x900000000`, `0x998800000`): always
+        //   prefer zero-copy `INPLACE` RAM (`big = false`), never shadow-copy to VRAM.
+        // - `PAGE_WRITECOMBINE (0x400) | PAGE_GRAPHICS_READWRITE (0x2000)` ->
+        //   GPU-primary static/streaming pools (`0x948a00000`, `0xac20c0000`): route
+        //   `>= 1 MiB` buffers to dedicated GDDR6 VRAM for max GPU bandwidth.
+        let big = if split_memory() {
+            const PAGE_WRITECOMBINE: u32 = 0x400;
+            const PAGE_GRAPHICS_RW: u32 = 0x2000;
+            const PAGE_GPU_COHERENT: u32 = 0x2_0000;
+            const PAGE_GRAPHICS_NOCACHE: u32 = 0x4_0000;
+            let prot = gdk_mem_protect(key.0, len);
+            if prot & (PAGE_GPU_COHERENT | PAGE_GRAPHICS_NOCACHE) != 0 {
+                let n = SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 64 || n == 512 {
+                    tracing::info!(
+                        coherent_inplace = n,
+                        wc_vram = SPLIT_STATS[1].load(Ordering::Relaxed),
+                        fallback = SPLIT_STATS[2].load(Ordering::Relaxed),
+                        "GDKX split-memory routing (VICTORY_SPLIT_MEMORY=1)"
+                    );
+                }
+                false
+            } else if prot & (PAGE_WRITECOMBINE | PAGE_GRAPHICS_RW) == (PAGE_WRITECOMBINE | PAGE_GRAPHICS_RW) {
+                let to_vram = cards() && (size >= (1u64 << 20).min(card_limits().0) || card_all());
+                if to_vram {
+                    let n = SPLIT_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n == 16 || n == 64 {
+                        tracing::info!(
+                            coherent_inplace = SPLIT_STATS[0].load(Ordering::Relaxed),
+                            wc_vram = n,
+                            fallback = SPLIT_STATS[2].load(Ordering::Relaxed),
+                            "GDKX split-memory routing (VICTORY_SPLIT_MEMORY=1)"
+                        );
+                    }
+                }
+                to_vram
+            } else {
+                SPLIT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                cards() && (size >= card_limits().0 || card_all())
+            }
+        } else {
+            cards() && (size >= card_limits().0 || card_all())
+        };
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {

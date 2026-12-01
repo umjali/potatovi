@@ -246,6 +246,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // GDKX split-memory class (PAGE_GPU_COHERENT, PAGE_GRAPHICS_NOCACHE, PAGE_WRITECOMBINE|RW).
+    if !at.is_null() && asked & 0x6_3c00 != 0 {
+        victory_gpu::title_memory_gdk_class(at as usize, size, asked);
+    }
     // Sparse / tiled virtual address spaces (`PAGE_GRAPHICS_NOACCESS` or >=8 GiB
     // placeholders) must never be opened as in-place D3D12 heaps.
     if !at.is_null() && (asked & PAGE_GRAPHICS_NOACCESS_BIT != 0 || size >= (8usize << 30)) {
