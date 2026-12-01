@@ -2265,7 +2265,7 @@ impl Guards {
         let rest = rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
-            let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));
+            let keep = std::time::Duration::from_millis(350).max(hot_rest() + std::time::Duration::from_millis(350));
             opened.retain(|_, o| o.at.elapsed() < keep);
             if opened.len() >= MANY {
                 opened.clear();
@@ -2274,8 +2274,9 @@ impl Guards {
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         let now = std::time::Instant::now();
         let hot = match opened.get(&block) {
-            // Written again within its rest and a little more: hotter.
-            Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
+            // Written again within its rest plus a 350 ms grace window (covers
+            // frame-to-frame hot writes even at 3-10 FPS): hotter.
+            Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(350) => {
                 port6_count(P6_HOT, 1);
                 o.hot.saturating_add(1).min(16)
             }
