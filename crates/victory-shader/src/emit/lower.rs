@@ -361,6 +361,8 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// Within-block LDS access state for eliding redundant `split_lds` barriers.
+    lds_state: LdsHazard,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1014,6 +1016,28 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// Whether redundant `split_lds` group barriers are elided within an IR block
+/// when no RAW/WAR/atomic LDS hazard exists (`VICTORY_SPLIT_LDS_ELIDE=0`
+/// restores unconditional barriers before every LDS instruction).
+pub fn split_lds_elide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_LDS_ELIDE").is_none_or(|v| v != "0"))
+}
+
+/// Within-block LDS access state since the last full group barrier, used to
+/// elide redundant `split_lds` `GroupMemoryBarrierWithGroupSync` barriers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsHazard {
+    /// No LDS access since the last full group barrier (safe for any access).
+    Clean,
+    /// Only `ds_read*` since the last full group barrier (RAR safe).
+    ReadOnly,
+    /// Only `ds_write*` since the last full group barrier.
+    WriteOnly,
+    /// Unknown predecessor state or atomic/exchange DS op (barrier needed).
+    Dirty,
+}
+
 fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -1824,6 +1848,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_state: LdsHazard::Clean,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2544,9 +2569,16 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            let mut emitted_entry = false;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
+                emitted_entry = super::group_sync() != 0;
             }
+            self.lds_state = if emitted_entry || (b == order[0] && preds.is_empty()) {
+                LdsHazard::Clean
+            } else {
+                LdsHazard::Dirty
+            };
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
@@ -4292,6 +4324,9 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        if super::group_sync() != 0 {
+            self.lds_state = LdsHazard::Clean;
+        }
     }
 
     /// Notes that the host waves meet in DXIL block `at` ([`take_meets`]).
@@ -5540,14 +5575,46 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            self.met(self.cur);
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let uniform_block = self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+            let (emit, next_state) = if split_lds_elide() {
+                if name.starts_with("ds_read") {
+                    (
+                        matches!(self.lds_state, LdsHazard::WriteOnly | LdsHazard::Dirty),
+                        LdsHazard::ReadOnly,
+                    )
+                } else if name.starts_with("ds_write")
+                    && !name.contains("rtn")
+                    && !matches!(name, "ds_write_b8" | "ds_write_b16" | "ds_write_b8_d16_hi" | "ds_write_b16_d16_hi")
+                {
+                    // WAW across Wave32 halves is unsafe if addresses overlap, so only Clean -> WriteOnly elides.
+                    (self.lds_state != LdsHazard::Clean, LdsHazard::WriteOnly)
+                } else {
+                    (self.lds_state != LdsHazard::Clean, LdsHazard::Dirty)
+                }
+            } else {
+                (true, LdsHazard::Dirty)
+            };
+            if uniform_block {
+                if super::group_sync() != 0 {
+                    self.lds_state = next_state;
+                }
+                if emit {
+                    // the two host waves of a console wave meet when an LDS hazard exists:
+                    // what the other half wrote is visible, and what it still reads is not overwritten
+                    self.met(self.cur);
+                    let mode = self.s.m.i32(meeting_mode());
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+            } else {
+                self.lds_state = LdsHazard::Dirty;
+                if emit {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+            }
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -5582,6 +5649,9 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if waits {
+                    self.lds_state = LdsHazard::Clean;
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),

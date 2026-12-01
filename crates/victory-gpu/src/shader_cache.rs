@@ -106,6 +106,10 @@ fn build() -> [u8; 32] {
         } else if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        if victory_shader::emit::split_lds_elide() {
+            bytes.extend_from_slice(b"VICTORY_SPLIT_LDS_ELIDE=1");
+            bytes.push(0);
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
