@@ -47,9 +47,22 @@ const CREATE_FRAMEGENERATION_HUDLESS: u64 = 0x0002_0009;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
-/// The versions our structures are those of.
-const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
-const SWAPCHAIN_VERSION: u32 = 4 << 22;
+/// The versions our structures are those of, newest first: SDK 2.4.0 down to
+/// SDK 2.2.0/2.3.0. FidelityFX refuses a version newer than its own with
+/// `ERROR_PARAMETER` (6) before making anything; the layouts are identical.
+const FRAMEGENERATION_VERSIONS: [u32; 4] = [
+    (4 << 22) | 2,
+    (4 << 22) | 1,
+    4 << 22,
+    (3 << 22) | (1 << 12) | 6,
+];
+const SWAPCHAIN_VERSIONS: [u32; 4] = [
+    4 << 22,
+    (3 << 22) | (1 << 12) | 7,
+    (3 << 22) | (1 << 12) | 5,
+    (3 << 22) | (1 << 12) | 4,
+];
+const ERROR_PARAMETER: u32 = 6;
 
 // Frame generation context creation flags.
 const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -409,7 +422,6 @@ pub(crate) fn swap_chain(
         return None;
     }
     let mut made: *mut c_void = std::ptr::null_mut();
-    let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: SWAPCHAIN_VERSION };
     let mut create = CreateSwapChainForHwnd {
         header: Header::new(CREATE_SWAPCHAIN_FOR_HWND_DX12),
         swap_chain: &mut made,
@@ -419,10 +431,18 @@ pub(crate) fn swap_chain(
         factory: factory.as_raw(),
         queue: queue.as_raw(),
     };
-    create.header.next = (&raw mut version).cast();
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
-    // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let (mut code, mut api) = (ERROR_PARAMETER, 0);
+    for v in SWAPCHAIN_VERSIONS {
+        let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: v };
+        create.header.next = (&raw mut version).cast();
+        // SAFETY: filled descriptions that live through the call.
+        code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+        api = v;
+        if code != ERROR_PARAMETER {
+            break;
+        }
+    }
     if code != OK || made.is_null() {
         tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
         return None;
@@ -446,6 +466,7 @@ pub(crate) fn swap_chain(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
+        api = %format_args!("{}.{}.{}", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
@@ -710,7 +731,6 @@ fn create_context(
     }
     let first_after_version: *mut Header =
         if hudless_format != DXGI_FORMAT_UNKNOWN && hudless_format != format { (&raw mut hudless).cast() } else { (&raw mut backend).cast() };
-    let mut version = Version { header: Header::new(CREATE_FRAMEGENERATION_VERSION), version: FRAMEGENERATION_VERSION };
     let mut create = CreateFrameGeneration {
         header: Header::new(CREATE_FRAMEGENERATION),
         flags,
@@ -718,11 +738,18 @@ fn create_context(
         max_render_size: render.into(),
         back_buffer_format: surface_format(format),
     };
-    version.header.next = first_after_version;
-    create.header.next = (&raw mut version).cast();
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
-    // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let mut code = ERROR_PARAMETER;
+    for v in FRAMEGENERATION_VERSIONS {
+        let mut version = Version { header: Header::new(CREATE_FRAMEGENERATION_VERSION), version: v };
+        version.header.next = first_after_version;
+        create.header.next = (&raw mut version).cast();
+        // SAFETY: filled descriptions that live through the call.
+        code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+        if code != ERROR_PARAMETER {
+            break;
+        }
+    }
     if code != OK || context.is_null() {
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;
