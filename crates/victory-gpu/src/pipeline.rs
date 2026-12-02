@@ -345,9 +345,9 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::ShadowMask
     } else if has(b"slod") || has(b"SLOD") || has(b"tree_imposter") || has(b"TreeImposter") || has(b"grass") || has(b"Grass") {
         RayOnly::LowDrawDistance
-    } else if has(b"MirrorReflection") || has(b"PS_MirrorPed") {
+    } else if has(b"MirrorReflection") || has(b"PS_MirrorPed") || has(b"PS_MIRROR") {
         RayOnly::StripMirror
-    } else if has(b"CascadeShadows") {
+    } else if has(b"CascadeShadows") || has(b"PS_ShadowRender") {
         RayOnly::StripShadows
     } else if has(b"VfxVBuffer") {
         RayOnly::StripVfx
