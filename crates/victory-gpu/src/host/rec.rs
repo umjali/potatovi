@@ -51,6 +51,20 @@ impl Rec {
         Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
     }
 
+    /// The underlying D3D12 list WITHOUT flushing held barriers.
+    ///
+    /// ONLY for pure command-list state setters (`SetPipelineState`,
+    /// `Set*Root*`, `SetDescriptorHeaps`, `IASet*`, `RSSet*`, `OMSet*`) that
+    /// latch register state and do not read/write GPU memory. Keeping barriers
+    /// held across pure state setup lets `VICTORY_JOIN_BARRIERS` coalesce
+    /// transitions and deduplicate back-to-back `UAV_BARRIER(NULL)` calls
+    /// (especially across stripped/skipped draws) until an actual GPU command
+    /// (`Draw*`, `Dispatch*`, `ExecuteIndirect`, `Copy*`, `Clear*`, `Close`)
+    /// flushes them through `Deref`.
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// Records `barriers` now, or holds them for the next use of the list.
     ///
     /// # Safety
@@ -79,15 +93,19 @@ impl Rec {
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
-        // Deduplicate back-to-back null-resource global UAV barriers with no GPU
-        // commands in between (Deref flushes `held` before any draw/dispatch/copy).
+        // Deduplicate back-to-back UAV barriers with no GPU execution commands
+        // in between (a global null-resource UAV barrier synchronizes all UAVs,
+        // so both subsequent global and named UAV barriers in the same batch
+        // are redundant).
         let mut has_global_uav = held.0.iter().any(is_global_uav);
         for b in barriers {
-            if is_global_uav(b) {
+            if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
                 if has_global_uav {
                     continue;
                 }
-                has_global_uav = true;
+                if is_global_uav(b) {
+                    has_global_uav = true;
+                }
             }
             held.0.push(unsafe { std::ptr::read(b) });
         }
