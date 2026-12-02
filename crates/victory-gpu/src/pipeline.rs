@@ -347,8 +347,14 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::LowDrawDistance
     } else if has(b"MirrorReflection") || has(b"PS_MirrorPed") || has(b"PS_MIRROR") {
         RayOnly::StripMirror
-    } else if has(b"CascadeShadows") || has(b"PS_ShadowRender") || has(b"ParaboloidShadows") {
+    } else if has(b"CascadeShadows")
+        || has(b"PS_ShadowRender")
+        || has(b"ParaboloidShadows")
+        || has(b"CS_GenerateShadowMasks_Checkerboard")
+    {
         RayOnly::StripShadows
+    } else if has(b"PropFoliageDeferred") || has(b"CS_Tree_BatchCull") {
+        RayOnly::StripFoliage
     } else if has(b"VfxVBuffer") {
         RayOnly::StripVfx
     } else if has(b"PuddleDetect") {
@@ -364,6 +370,7 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         || has(b"CS_ScreenProbes_EvaluateRayRequests")
         || has(b"CS_ScreenProbes_GenerateShaderBins")
         || has(b"CS_GenerateShaderBinOffsets")
+        || has(b"CS_SolvePerVertConstraint")
         || has(b"ReflectiveCaustics")
         || has(b"VolumetricCloud")
         || has(b"VolumetricFog")
@@ -399,6 +406,7 @@ enum RayOnly {
     StripPuddle,
     StripTrail,
     StripHair,
+    StripFoliage,
 }
 
 #[cfg(all(test, windows))]
@@ -447,6 +455,7 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
                     "trail" => mask |= 1 << 4,
                     "hair" => mask |= 1 << 5,
                     "fx" => mask |= 1 << 6,
+                    "foliage" => mask |= 1 << 7,
                     _ => {}
                 }
             }
@@ -476,6 +485,7 @@ fn is_rt_only_skipped(kind: RayOnly) -> bool {
         RayOnly::StripPuddle => strip() & (1 << 3) != 0,
         RayOnly::StripTrail => strip() & (1 << 4) != 0,
         RayOnly::StripHair => strip() & (1 << 5) != 0,
+        RayOnly::StripFoliage => strip() & (1 << 7) != 0,
     }
 }
 

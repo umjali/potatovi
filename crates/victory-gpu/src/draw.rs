@@ -4601,6 +4601,26 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if kind == MESH {
+            static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let cap = *CAP.get_or_init(|| {
+                std::env::var("VICTORY_MAX_INDIRECT_DRAWS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+            });
+            if cap > 0 {
+                static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let cur = crate::frame::current();
+                if FRAME.swap(cur, std::sync::atomic::Ordering::Relaxed) != cur {
+                    COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= cap {
+                    return false;
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
