@@ -10142,6 +10142,16 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
+            // FSR 3 frame generation: prepare dispatch last in list before Present.
+            crate::streamline::fsr::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [width, height],
+                format,
+                (texture, state.0 as u32),
+                false,
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10331,6 +10341,16 @@ impl Host {
             p.menu.draw(self, copy, &back, (width, height), format);
             after.push(transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
             list.ResourceBarrier(&after);
+            // FSR 3 frame generation (two-plane Series S): pass plane 0 (world) as hudless.
+            crate::streamline::fsr::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [width, height],
+                format,
+                (first, first_state),
+                true,
+            );
             copy.close();
             match slot {
                 Some(i) => {
@@ -10386,11 +10406,20 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = crate::streamline::present_hooked(
-                factory
-                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
-            );
+            // FSR 3 frame generation: FidelityFX frame interpolation swap chain.
+            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
+            if fsr.is_some() {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+            let swap_chain = if let Some(swap_chain) = fsr {
+                swap_chain
+            } else {
+                crate::streamline::present_hooked(
+                    factory
+                        .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                )
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
