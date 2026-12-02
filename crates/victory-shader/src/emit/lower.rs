@@ -1271,12 +1271,26 @@ thread_local! {
 }
 
 /// The bits of [`super::rdna`] that count on this host.
+/// On AMD RDNA hosts all bits of [`super::rdna_float`] apply; on NVIDIA/other
+/// hosts `VICTORY_FAST_FLOAT` (default ON; `0` disables) enables native 1-cycle
+/// `FMax`/`FMin`/`Med3`/`Frc` (eliminates 6-18 extra emulated ALU instructions
+/// per op and cuts VGPR pressure across all Mesh/Vertex/Pixel/Compute shaders).
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        return super::rdna_float();
+    }
+    static FAST_FLOAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FAST_FLOAT.get_or_init(|| {
+        if std::env::var_os("VICTORY_FAST_FLOAT").is_some_and(|v| v == "0") {
+            0
+        } else {
+            super::rdna::MAX_MIN | super::rdna::MED3 | super::rdna::FRACT | super::rdna::LEGACY
+        }
+    })
 }
 
 /// The refusal of a first half of an interpolation whose result is read
