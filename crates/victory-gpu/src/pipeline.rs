@@ -363,6 +363,7 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         || has(b"CS_GatherAlphaVBuffer")
         || has(b"CS_ScreenProbes_EvaluateRayRequests")
         || has(b"CS_ScreenProbes_GenerateShaderBins")
+        || has(b"CS_GenerateShaderBinOffsets")
         || has(b"ReflectiveCaustics")
         || has(b"VolumetricCloud")
         || has(b"VolumetricFog")
