@@ -347,7 +347,7 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::LowDrawDistance
     } else if has(b"MirrorReflection") || has(b"PS_MirrorPed") || has(b"PS_MIRROR") {
         RayOnly::StripMirror
-    } else if has(b"CascadeShadows") || has(b"PS_ShadowRender") {
+    } else if has(b"CascadeShadows") || has(b"PS_ShadowRender") || has(b"ParaboloidShadows") {
         RayOnly::StripShadows
     } else if has(b"VfxVBuffer") {
         RayOnly::StripVfx
@@ -357,9 +357,13 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::StripTrail
     } else if has(b"CS_InterpolateStrands") {
         RayOnly::StripHair
-    } else if has(b"CS_RayMiss_Volumetrics")
+    } else if has(b"CS_RayMiss_")
         || has(b"CS_TransmissionVolumetrics")
         || has(b"CS_AccumulateLocalLightInscatteringVolume")
+        || has(b"CS_GatherAlphaVBuffer")
+        || has(b"CS_ScreenProbes_EvaluateRayRequests")
+        || has(b"CS_ScreenProbes_GenerateShaderBins")
+        || has(b"ReflectiveCaustics")
         || has(b"VolumetricCloud")
         || has(b"VolumetricFog")
         || has(b"MotionBlur")
